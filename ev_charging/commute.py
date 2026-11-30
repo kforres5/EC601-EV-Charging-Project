@@ -41,10 +41,12 @@ strategy only sees what a real driver could: its own SOC and schedule, posted
 prices (via PlanningView), and its own work limits.
 
 Step order (15 minutes by default):
+  (start) every strategy's begin_step() is called once per car (MARL agents decide here)
   0. cars at a public station leave once done; cars at home may head out to one
      (also: finished days' public station fixed costs are split among that day's users)
   1. cars whose driver left a site unplug
-  2. work rules (move-your-car, daily limit) move cars off work chargers
+  2. work rules: a strategy may release its work charger (release_charger);
+     move-your-car and the daily limit move cars off work chargers
   3. cars at home plug into their own charger; cars at work ask their strategy
      whether to plug in; cars at a station plug in; no charger free = wait
   4. plugged-in cars charge (strategy picks how much; at a station, the visit's target);
@@ -97,12 +99,19 @@ class CommuteEVResult:
     work_plugged_hours: float
     moves: int                      # moved off a work charger by the move-your-car rule
     limit_moves: int                # moved off a work charger by the daily limit
+    releases: int = 0               # unplugged at work by its own strategy (release_charger)
     public_kwh: float = 0.0
     public_cost: float = 0.0
     public_visits: int = 0
     public_hours: float = 0.0       # time spent on public visits, detours included
     public_waiting_hours: float = 0.0
     public_kwh_by_kind: dict = field(default_factory=dict)   # {"L2": .., "DCFC": ..}
+    value_of_time: float = 0.0      # $/hour (cfg.value_of_time), for time_cost
+
+    @property
+    def time_cost(self) -> float:
+        """The driver's time on public charging trips, in dollars (A7)."""
+        return self.public_hours * self.value_of_time
     public_fixed_cost: float = 0.0  # this driver's share of public stations' network + maintenance
     home_fixed_cost: float = 0.0    # network + maintenance fee for the home L2 charger
 
@@ -181,6 +190,7 @@ class CommuteResult:
     peak_home_at: Optional[datetime] = None
     strategy: str = ""
     stations: list[StationResult] = field(default_factory=list)
+    notes: str = ""                 # e.g. the central controller's solver summary
     work_capped_hours: float = 0.0      # hours the work hub's demand exceeded p_max_kw
     work_curtailed_kwh: float = 0.0     # energy it couldn't deliver because of the cap
     work_fixed_cost: float = 0.0        # network + maintenance over the run
@@ -193,6 +203,16 @@ class CommuteResult:
     @property
     def total_cost(self) -> float:
         return sum(r.cost for r in self.ev_results)
+
+    @property
+    def time_cost(self) -> float:
+        """All drivers' time on public charging trips, in dollars (value of time, A7)."""
+        return sum(r.time_cost for r in self.ev_results)
+
+    @property
+    def site_bills_total(self) -> float:
+        """Utility bills of the work hub and every public station."""
+        return self.work_site_cost + sum(st.site_cost for st in self.stations)
 
     @property
     def work_revenue(self) -> float:
@@ -227,12 +247,38 @@ class PlanningView:
         self.step = sim.clock.step
         self.step_hours = sim.clock.step_hours
         self.efficiency = sim.cfg.charging_efficiency
+        self.value_of_time = sim.cfg.value_of_time
         self.buffer_kwh = sim.cfg.soc_buffer * ev.battery_kwh
         self.cap_kwh = ev.required_soc * ev.battery_kwh
         self.home: Optional[Site] = sim.homes.get(ev.ev_id)
         self.work: Site = sim.work
         self.public_stations: list[Site] = list(sim.public.values())
         self.itinerary: Itinerary = sim.itinerary[ev.ev_id]
+
+    # -- the car's own situation right now (what its driver can see)
+    @property
+    def location(self) -> Location:
+        return self.itinerary.location_at(self.now)
+
+    @property
+    def plugged_site(self) -> Optional[Site]:
+        """The site this car is plugged into, if any."""
+        return self._sim._plugged.get(self.ev.ev_id)
+
+    @property
+    def is_waiting(self) -> bool:
+        """At work or a station, wanted a charger last step and none was free."""
+        return self.ev.ev_id in self._sim._waiting
+
+    def free_chargers(self, site: Site) -> Optional[int]:
+        """Free chargers at `site`, if this driver can see them: the work hub
+        while the car is there (the driver is standing in the lot), and public
+        stations at any time (station apps show live availability). Else None."""
+        if site is self.work and self.location is not Location.WORK:
+            return None
+        if site.owner is not None and site.owner != self.ev.ev_id:
+            return None
+        return site.station.num_available
 
     def site_for(self, location: Location, t: Optional[datetime] = None) -> Optional[Site]:
         if location is Location.HOME:
@@ -273,24 +319,87 @@ class PlanningView:
         """Last day with posted prices: on-peak prices are set the day before."""
         return self.now.date() + timedelta(days=1)
 
-    def price_forecast(self, site: Site, t: datetime) -> float:
+    def price_forecast(self, site: Site, t: datetime, utility: bool = False) -> float:
         """Driver price at t, as known now. Flat prices and off-peak prices (set
         monthly) are known ahead; on-peak prices past tomorrow are guessed as the
-        latest posted on-peak price."""
+        latest posted on-peak price. utility=True gives what the site itself pays
+        per kWh (supply + delivery) under the same rule, instead of the driver price."""
+        price = site.utility.price_at if utility else site.driver_price
         try:
-            if site.flat_price is not None or t.date() <= self.known_until():
-                return site.driver_price(t)
+            if (site.flat_price is not None and not utility) or t.date() <= self.known_until():
+                return price(t)
             if not site.is_on_peak(t):
-                return site.driver_price(t)
+                return price(t)
             d = self.known_until()
             for _ in range(7):
                 ref = datetime.combine(d, time(site_peak_hour(site)))
                 if site.is_on_peak(ref):
-                    return site.driver_price(ref)
+                    return price(ref)
                 d -= timedelta(days=1)
-            return site.driver_price(t)
+            return price(t)
         except KeyError:     # past the end of the price data
-            return site.driver_price(self.now)
+            return price(self.now)
+
+
+class FleetView:
+    """Full-information view for a centralized controller (central_controller.py):
+    every car's state, schedule and work-charging use, and every site's chargers.
+    Prices still follow the posted, day-ahead rule (`price_forecast`, same as
+    PlanningView), so the controller can't see future prices any driver couldn't.
+    Decentralized strategies never get this view; they get a PlanningView."""
+
+    def __init__(self, sim: "CommuteSimulation") -> None:
+        self._sim = sim
+
+    # -- time and settings
+    @property
+    def now(self) -> datetime:
+        return self._sim.clock.now
+
+    @property
+    def step(self) -> timedelta:
+        return self._sim.clock.step
+
+    @property
+    def step_hours(self) -> float:
+        return self._sim.clock.step_hours
+
+    @property
+    def cfg(self) -> CommuteConfig:
+        return self._sim.cfg
+
+    # -- cars and sites
+    @property
+    def evs(self) -> list[EV]:
+        return list(self._sim.evs)
+
+    @property
+    def work(self) -> Site:
+        return self._sim.work
+
+    @property
+    def public_stations(self) -> list[Site]:
+        return list(self._sim.public.values())
+
+    def view(self, ev: EV) -> PlanningView:
+        """The car's own PlanningView (home charger, power, prices, work limits)."""
+        return PlanningView(self._sim, ev)
+
+    def itinerary(self, ev: EV) -> Itinerary:
+        return self._sim.itinerary[ev.ev_id]
+
+    def plugged_at(self, ev: EV) -> Optional[Site]:
+        return self._sim._plugged.get(ev.ev_id)
+
+    def can_use_work_today(self, ev: EV) -> bool:
+        """False once the car has been moved off a work charger today."""
+        return ev.ev_id not in self._sim._parked
+
+    def worked_today(self, ev: EV) -> bool:
+        """True if the car has already had a work-charging session today."""
+        today = self.now.date()
+        return (self._sim._work_plugged_day[ev.ev_id].get(today, 0.0) > 0
+                or ev.ev_id in self._sim._parked)
 
 
 def site_peak_hour(site: Site) -> int:
@@ -324,6 +433,7 @@ class CommuteSimulation:
         self._station_kwh = defaultdict(float)
         self._station_revenue = defaultdict(float)
         self._station_peak = defaultdict(float)
+        self.steps_run = 0
         self._days_seen: set[date] = set()             # calendar days the run touched (daily fees)
         self._station_users: dict[tuple[str, date], set[str]] = defaultdict(set)   # (station, day) -> ev_ids that charged
         self._fee_revenue = defaultdict(float)                                     # station -> per-user fees collected
@@ -350,15 +460,30 @@ class CommuteSimulation:
         self.evs.append(ev)
         self._stats[ev.ev_id] = defaultdict(float, min_soc=ev.soc)
 
+    def fleet_view(self) -> FleetView:
+        """Full information, for a centralized controller only (see FleetView)."""
+        return FleetView(self)
+
     def run(self) -> CommuteResult:
-        steps = 0
         while not self.clock.done:
+            self.step()
+        return self.finish()
+
+    def step(self) -> None:
+        """Run one timestep and move the clock on. run() = step() until the end,
+        then finish(); the RL environment (marl/env.py) calls them itself."""
+        self._step()
+        self.clock.advance()
+        self.steps_run += 1
+
+    def finish(self) -> CommuteResult:
+        """Results so far (call once, after the last step)."""
             self._step()
             self.clock.advance()
             steps += 1
         self._settle_public_fees()
         self._record(self.clock.now, {}, closing=True)
-        return self._collect(steps)
+        return self._collect(self.steps_run)
 
     # ------------------------------------------------------------ helpers
     def _ctx(self, ev: EV, site: Optional[Site], now: datetime) -> ChargeContext:
@@ -430,6 +555,11 @@ class CommuteSimulation:
                 ev.cost += home.fixed_cost_per_day
                 self._stats[ev.ev_id]["home_fixed_cost"] += home.fixed_cost_per_day
 
+        # start: strategies that decide once per step (MARL agents) decide now
+        for ev in self.evs:
+            if type(ev.strategy).begin_step is not Strategy.begin_step:
+                ev.strategy.begin_step(ev, PlanningView(self, ev))
+
         # 0. public visits: leave the station when done; maybe head out to one
         for ev in self.evs:
             itin = self.itinerary[ev.ev_id]
@@ -466,7 +596,11 @@ class CommuteSimulation:
                 continue
             idle = self._idle_since.get(ev.ev_id)
             used = self._work_plugged_day[ev.ev_id].get(today, 0.0)
-            if w.move_window is not None and idle is not None and now >= idle + w.move_window:
+            if ev.strategy.release_charger(ev, self._ctx(ev, w, now)):
+                self._unplug(ev)
+                self._parked.add(ev.ev_id)
+                self._stats[ev.ev_id]["releases"] += 1
+            elif w.move_window is not None and idle is not None and now >= idle + w.move_window:
                 self._unplug(ev)
                 self._parked.add(ev.ev_id)
                 self._stats[ev.ev_id]["moves"] += 1
@@ -712,11 +846,13 @@ class CommuteSimulation:
                 work_waiting_hours=s["work_waiting_hours"],
                 work_plugged_hours=s["work_plugged_hours"],
                 moves=int(s["moves"]), limit_moves=int(s["limit_moves"]),
+                releases=int(s["releases"]),
                 public_kwh=s["public_kwh"], public_cost=s["public_cost"],
                 public_visits=int(s["public_visits"]), public_hours=s["public_hours"],
                 public_waiting_hours=s["public_waiting_hours"],
                 public_kwh_by_kind={k: s[f"public_kwh_{k}"] for k in ("L2", "DCFC")
                                     if s[f"public_kwh_{k}"] > 0},
+                value_of_time=self.cfg.value_of_time,
                 public_fixed_cost=s["public_fixed_cost"],
                 home_fixed_cost=s["home_fixed_cost"],
             ))

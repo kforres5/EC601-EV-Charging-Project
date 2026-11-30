@@ -103,6 +103,13 @@ simplification.
 Each driver has a **value of time** ($/hour). Going to a public station costs detour time plus
 time spent charging. Without this, every driver goes to the cheapest station and prices race down
 to the cost floor.
+**Implemented Nov 17** as `CommuteConfig.value_of_time` ($/hour, one value for every driver;
+`--value-of-time`). Every strategy uses it for the time of a public trip (detours, waiting,
+charging): greedy compares stations on price + time per kWh, the centralized controller adds the
+time to its objective, and it is in the MARL reward and observation. Default 0 (money only), so
+earlier results stay comparable. Suggested value: **$19.40/hour**, USDOT's value of personal
+travel time (Benefit-Cost Analysis Guidance 2025, Table A-2, 2023 dollars). Waiting for a work
+charger costs nothing: the driver is at work.
 
 ### A8. Charge goals span days
 A driver's goal is to have enough charge for **the next day's driving plus a safety buffer**
@@ -128,6 +135,10 @@ JPL site (an employees-only workplace garage).
 ### M2. Agents
 - **Drivers:** independent MARL agents. Each 15-minute step: where to charge (home / work /
   public station *i* / none) and whether to charge now.
+  **Implemented Nov 16** (`ev_charging/marl/`, [MARL_Agent_Plan.md](MARL_Agent_Plan.md)): one
+  learner per car, nothing shared; a contextual bandit (LinTS) and PPO; 6 actions (wait, charge,
+  public Level 2 / DC fast top-up or fill); the observation is built from the car's own
+  `PlanningView` only.
 - **Stations:** start with a **fixed pricing rule** (cost-plus base price + load surge). Make them
   learning agents (one action per day) only after driver agents train well. Two kinds of learning
   agents at once makes training much less stable (Rate et al. needed ~500 simulated days for PPO
@@ -135,6 +146,11 @@ JPL site (an employees-only workplace garage).
 
 ### M3. Driver objective
 Minimize money spent + value of time × time spent, subject to the charge goal (A8; penalty if missed).
+**Implemented Nov 16** as the agents' reward (`ev_charging/marl/reward.py`): −money − value of
+time × hours on public trips − $1 per kWh below the buffer per hour − $5 per kWh the battery didn't
+have. Value of time comes from `CommuteConfig.value_of_time` (A7; default 0). Two extra terms make it learnable:
+energy added is valued at the driver's cheapest regular price + 2¢, and each kWh added while short
+of the goal (buffer + next 24 h of driving) earns $0.50. Sizes are placeholders.
 
 ### M4. Station objective
 Maximize profit = revenue − energy − delivery − demand charge (billed monthly) − fixed,
@@ -163,10 +179,14 @@ moves the car to a regular spot for the rest of the day.
 - **Stations:** profit, utilization, monthly peak kW.
 - **Grid:** peak load, share of time at `P_max` / transformer cap.
 
-Baselines: random, greedy (cheapest slot), and centralized optimization with full information.
+Baselines: greedy (cheapest slot; the simplest baseline) and centralized optimization (a controller
+that coordinates all cars, seeing prices one day ahead; implemented Nov 11, see
+Centralized_Controller_Plan.md). Always-charge is kept as an uncontrolled
+reference. A random baseline was dropped (Nov 11): it says little that greedy doesn't.
 
 ### M8. Train / test split
 Hold out **whole months**, not random days (e.g. train Jul 2025–Mar 2026, test Apr–Jun 2026).
+**Implemented Nov 16** (`train_marl.py`): train on Oct 2024 – Jun 2026, test on Jul – Oct 2026.
 Make sure test data includes unusual months (see the January notes below).
 
 ---

@@ -60,6 +60,11 @@ the checkboxes below (`python scripts/make_uml_diagram.py`).
 - [x] Single-hub `Simulation` (hub at work or at home, move-your-car rule) for the earlier runners
 - [x] **`CommuteSimulation`**: home + work + public in one run; cars charge only where the driver is,
       battery drains while driving; step order documented in `commute.py`
+- [x] `FleetView` (`CommuteSimulation.fleet_view()`): full information for the centralized controller
+      only; same day-ahead prices as everyone else
+- [x] `release_charger()` hook: a strategy can free its work charger when its session is over
+- [x] `begin_step()` hook (a strategy that decides once per car per step decides here) and
+      `CommuteSimulation.step()` / `finish()` so the RL environment can run one step at a time
 - [x] `PlanningView`: what one driver can see (own SOC, schedule, posted prices with on-peak one day
       ahead, own work limits). First version of the agent's observation **(M2)**
 - [x] One output folder per run: `outputs/runX_[parameters]/` with summary.txt and params.json
@@ -74,7 +79,10 @@ the checkboxes below (`python scripts/make_uml_diagram.py`).
 - [x] Detours to public stations from home (`Itinerary`, `Visit`): start 06:00–22:00, back home
       before the next commute **(A7)**
 - [ ] Weekend and errand trips instead of staying home all day (NHTS trip data is in `driver_data/`) **(M1)**
-- [ ] Value of time ($/hour) for each driver **(A7)**
+- [x] Value of time ($/hour) **(A7)**: `CommuteConfig.value_of_time`, one value for every driver,
+      used by every strategy (`--value-of-time`). Default 0 (money only) so earlier results stay
+      comparable; USDOT's value of personal travel time is $19.40/hour
+  - [ ] A different value per driver (now one value for the whole fleet)
 - [ ] Stop at a public station on the way home from work instead of a separate trip from home
 - [ ] *On hold:* overstay penalty: drivers who don't move on time, plus an hourly overstay fee
 
@@ -97,14 +105,25 @@ the checkboxes below (`python scripts/make_uml_diagram.py`).
 ## 6. Strategies (`strategies/`)
 - [x] Strategy interface: `decide()` (single hub), `wants_charger()` (plug in at work?),
       `charge_limit_kwh()` (how much now), `public_visit()` (go to a station? which? how much?)
-- [x] Baseline: always charge when plugged in (`AlwaysCharge`; fills up at the fastest public
+- [x] Reference: always charge when plugged in, i.e. uncontrolled charging (`AlwaysCharge`; fills up at the fastest public
       station when home can't cover tomorrow)
-- [x] Baseline: greedy (cheapest slots across home and work over 96 h, keeps the 20% buffer,
+- [x] Baseline: greedy, the simplest baseline (cheapest slots across home and work over 96 h, keeps the 20% buffer,
       replans when blocked, cheapest public station that fits; `strategies/greedy.py`)
-- [ ] Baseline: random
-- [ ] Baseline: centralized optimization with full information (MILP, e.g. PuLP or OR-Tools).
-      Branch `centralized-strategy` exists (no code yet; update it from `main` first)
-- [ ] Independent learners: contextual bandit (LinTS) first, then PPO (Stable-Baselines3) **(M2)**
+- [x] Baseline: centralized controller (`central_controller.py` + `strategies/centralized.py`):
+      one MILP for the whole fleet (scipy / HiGHS); minimizes what drivers pay; sees prices only one
+      day ahead; plans home, work and public charging. Plan, decisions and first results:
+      [Centralized_Controller_Plan.md](Centralized_Controller_Plan.md); `run_greedy.py --strategy all`
+  - [x] Optional "system cost" objective that includes the sites' demand charges
+        (`CentralController(objective="system")`, `run_greedy.py --central-objective system`)
+  - [x] Value of time in the objective (A7): a public trip costs the driver's time
+- [x] Independent learners, one per car, nothing shared **(M2)**: contextual bandit (LinTS,
+      `marl/lints.py`), then PPO (Stable-Baselines3 `MaskablePPO`, `marl/ppo.py`); they run in the
+      simulation through `strategies/marl.py` (`run_greedy.py --strategy marl --marl-checkpoint ...`).
+      Plan, decisions and first results: [MARL_Agent_Plan.md](MARL_Agent_Plan.md)
+  - [x] Tune PPO and run several training seeds (`scripts/sweep_marl.py`; results in MARL_Agent_Plan.md)
+  - [x] An agent frees its work charger when its battery is full (`release_charger`), like the
+        centralized controller
+- Dropped (Nov 11): a random baseline. Greedy is the simplest baseline instead.
 
 ---
 
@@ -122,13 +141,21 @@ the checkboxes below (`python scripts/make_uml_diagram.py`).
 
 ---
 
-## 8. Not built yet: RL environment and reward
-- [ ] Wrap `CommuteSimulation` as a multi-agent environment (Gymnasium / PettingZoo style
-      `reset(seed)` / `step(actions)`)
-- [ ] Observation per driver, starting from `PlanningView` (public info only, no shared data) **(M2)**
-- [ ] Action per driver: where (home / work / public station / none), when, and how much to charge
-- [ ] Driver reward: −(money + value of time × time) − penalty for missing the charge goal **(M3, A8)**
-- [ ] Training runs and checkpoints (Rate et al. needed ~500 simulated days for PPO)
+## 8. RL environment and reward (`marl/`, `train_marl.py`)
+- [x] `ChargingEnv` (`marl/env.py`): `CommuteSimulation` as a multi-agent environment, PettingZoo
+      parallel style `reset(seed)` / `step(actions)`; one-week episodes on random Mondays
+- [x] Observation per driver (`marl/observation.py`): 50 numbers from its own `PlanningView`
+      (public info only, no shared data) **(M2)**
+- [x] Action per driver: wait, charge (home / work), or a public trip (Level 2 or DC fast,
+      top-up or fill), with a mask of what is possible now
+- [x] Driver reward (`marl/reward.py`): −money − value of time × time − penalties for the charge
+      goal, plus an energy value and a goal credit that make it learnable **(M3, A8)**
+  - [x] Value of time in the reward (A7): taken from the scenario (`--value-of-time`), the same
+        value greedy and central use; the agents see a trip's time cost in their observation
+  - [x] How much results depend on the penalty and credit sizes (`scripts/sweep_marl.py --vary ...`;
+        results in MARL_Agent_Plan.md)
+- [x] Training runs and checkpoints (`train_marl.py`, `marl/training.py`): train, save one file per
+      car, test on held-out weeks against the baselines (Rate et al. needed ~500 simulated days for PPO)
 
 ---
 
@@ -150,9 +177,19 @@ the checkboxes below (`python scripts/make_uml_diagram.py`).
 
 ---
 
-## 11. Not built yet: Experiments
-- [ ] Train/test split by whole months (price data covers Oct 2024 – Oct 2026,
-      e.g. train Oct 2024 – Jun 2026, test Jul – Oct 2026) **(M8)**
+## 11. Experiments
+- [x] First sweep: when the centralized controller beats greedy on price (season x work fee x
+      work chargers x share without home charging; `scripts/sweep_central_vs_greedy.py`; results in
+      [Centralized_Controller_Plan.md](Centralized_Controller_Plan.md))
+  - [ ] Explain why central is 0.1-0.4% pricier in some January 2-3 charger runs (tie-break costs?
+        1% optimality gap?)
+- [x] Train/test split by whole months: train Oct 2024 – Jun 2026, test Jul – Oct 2026
+      (`train_marl.py --train-from / --train-to / --test-from / --test-to`) **(M8)**
+- [x] First MARL results: bandit and PPO against always / greedy / central on held-out weeks
+      ([MARL_Agent_Plan.md](MARL_Agent_Plan.md))
+- [ ] PPO agents: close the gap to the bandit ($0.210-0.235/kWh across training seeds against the
+      bandit's $0.201). Tried so far: longer training, bigger updates (MARL_Agent_Plan.md).
+      Next: more seeds at `n_steps=512`, a larger network, a shared starting policy
 - [ ] Stress tests: July 2025 (big gap), March 2026 (small gap), January 2026 (flipped prices, 81.8¢ spike)
 - [ ] Run each experiment with several random seeds; compare against all baselines
 - [ ] Results tables and charts for the final presentation
@@ -173,7 +210,7 @@ the checkboxes below (`python scripts/make_uml_diagram.py`).
 | Sprint | Dates | Lead | Focus |
 |---|---|---|---|
 | Sprint 3 | Oct 26 – Nov 8 | Kathryn | Data, pricing layers, sites refactor (done) |
-| Sprint 4 | Nov 9 – Nov 22 | Nuo | Random + centralized baselines (6), RL environment + reward (8), station pricing (9) |
-| Sprint 5 | Nov 23 – Dec 7 | Lidia & Kathryn | Train MARL agents (6, 8), experiments (11), docs and final presentation |
+| Sprint 4 | Nov 9 – Nov 22 | Nuo | Centralized baseline (6, done), RL environment + reward + first agents (6, 8, done Nov 16), station pricing (9) |
+| Sprint 5 | Nov 23 – Dec 7 | Lidia & Kathryn | Tune and train MARL agents (6, 8), experiments (11), docs and final presentation |
 
 If time runs short, drop learning station agents (9) and grid caps (10) first.

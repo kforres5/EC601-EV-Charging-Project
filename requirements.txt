@@ -1,2 +1,6 @@
 pytest
 matplotlib>=3.7
+scipy>=1.9          # scipy.optimize.milp (HiGHS) for the centralized controller
+numpy               # MARL agents (observations, the LinTS bandit)
+# The PPO learner also needs Stable-Baselines3 (a large install, it brings PyTorch):
+#     pip install -r requirements-ppo.txt
