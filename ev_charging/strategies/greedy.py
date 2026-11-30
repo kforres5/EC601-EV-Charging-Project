@@ -16,6 +16,8 @@ Plan (re-made every day, and whenever things didn't go as planned):
      earliest slot (tie_break="earliest") or the latest ("latest").
      The battery never goes above the car's required_soc.
   3. Charge what the plan says for the current step.
+     (With a value of time, cfg.value_of_time, "cheapest station" in step 4 means
+     price plus the driver's time for the trip, per kWh.)
   4. Public charging: if home + work can't keep the buffer and the first dip is
      within `public_lookahead_hours`, book a public visit now (only possible from
      home). Pick the cheapest station that can deliver what's missing over the
@@ -30,8 +32,8 @@ builds a new plan from the actual state. This is the "replan when blocked"
 rule from Rate et al.: future work slots are assumed available until the car
 finds them taken.
 
-This is a myopic, price-only baseline: it has no value of time, ignores
-congestion it can't see yet, and buys the minimum (so it runs near the buffer).
+This is a myopic baseline: it ignores congestion it can't see yet and buys the
+minimum (so it runs near the buffer).
 """
 from __future__ import annotations
 
@@ -127,7 +129,10 @@ class Greedy(Strategy):
             deliverable = view.power_kw(st) * (latest - arrive).total_seconds() / 3600
             target = min(room, plan.unmet_kwh + detour_kwh, deliverable)
             enough = deliverable >= min(room, urgent + detour_kwh) - _EPS
-            key = (True, -st.flat_price) if enough else (False, deliverable)
+            # price per kWh, plus the driver's time for the trip (detours + charging) per kWh
+            hours = 2 * st.detour.total_seconds() / 3600 + target / max(view.power_kw(st), _EPS)
+            per_kwh = st.flat_price + view.value_of_time * hours / max(target, _EPS)
+            key = (True, -per_kwh) if enough else (False, deliverable)
             if best is None or key > best[0]:
                 best = (key, st, target)
         if best is None or best[2] <= _EPS:

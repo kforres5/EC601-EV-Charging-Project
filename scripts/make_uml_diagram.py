@@ -27,7 +27,7 @@ STATUS = {       # header fill, border, body fill
     "todo": ("#f8cecc", "#b85450", "#fffafa"),
 }
 TODO_COLOR = "#a33a39"
-AS_OF = "Nov 16, 2026"
+AS_OF = "Nov 17, 2026"
 
 cells = []       # xml strings (containers first, then classes, then edges)
 boxes = {}       # id -> (x, y, w, h, package)
@@ -201,6 +201,7 @@ y_cc = cls("CommuteConfig", "CommuteConfig", [
     "public: tuple[PublicStationConfig]",
     "vehicle: VehicleSpec (Honda Prologue)",
     "soc_buffer = 0.20  (charge goal, A8)",
+    "value_of_time = 0 $/h  (A7; USDOT: 19.40)",
     "peak: PeakWindow",
     "include_delivery, prorate_fixed_charges",
     "public_visit_hours = (6, 22)",
@@ -333,7 +334,7 @@ y_drv = cls("DriverProfile", "DriverProfile", [
     "work_start 7:45, work_end 16:30 (NHTS median)",
     "commute 10.5 mi / 25 min, work_days Mon-Fri",
 ], ["segments(day),  location_at(t)", "driving_miles(start, end)"], X4, y_ev + GAP, "driver",
-    status="partial", todo=["weekend / errand trips (NHTS)", "value of time ($/hour)"])
+    status="partial", todo=["weekend / errand trips (NHTS)", "value of time per driver (now one for all)"])
 y_loc = cls("Location", "Location", ["HOME, WORK, DRIVING, PUBLIC"], [], X4, y_drv + GAP, "driver",
             stereotype="enum")
 X4b = X4 + W + 40
@@ -384,6 +385,7 @@ y_st = cls("Strategy", "Strategy", ["name"], [
     "charge_limit_kwh(ev, ctx) -> kWh (plugged in)",
     "public_visit(ev, view) -> (station, kWh)",
     "release_charger(ev, ctx) -> bool",
+    "begin_step(ev, view)   (start of every step)",
 ], X6, Y5, "strat", w=380, stereotype="abstract")
 y_ctx = cls("ChargeContext", "ChargeContext", ["now, step, site, price, is_on_peak", "view: PlanningView"], [],
             X6 + 420, Y5, "strat")
@@ -404,16 +406,20 @@ Y6c = max(y_al, y_gr) + 60
 y_cent = cls("Centralized", "CentralizedStrategy + CentralController", [
     "sees all cars (FleetView); prices 1 day ahead",
     "one MILP for the fleet: home, work, public",
-    "minimizes what drivers pay; 96 h, re-plans daily",
+    "minimizes what drivers pay (+ value of time)",
+    "   or objective=system: bills + demand charges",
+    "96 h horizon, re-plans daily",
 ], ["ensure_plan() -> FleetPlan  (scipy / HiGHS)", "release_charger(): free work charger"],
     X6 + 190, Y6c, "strat", w=360, stereotype="baseline: centralized",
-    note="central_controller.py, strategies/centralized.py",
-    status="partial", todo=["optional system-cost objective (demand charges)"])
-y_marl = cls("MARL", "Independent MARL agent", [
-    "one agent per EV: LinTS bandit, then PPO",
-    "acts on: where, when and how much to charge",
-    "sees only PlanningView (no shared data)",
-], [], X6 + 580, Y6c, "strat", w=360, planned=True, stereotype="the project's method (not built)")
+    note="central_controller.py, strategies/centralized.py")
+y_marl = cls("MARL", "MARLStrategy + independent agents", [
+    "one learner per EV, nothing shared",
+    "LinTSAgent (bandit), PPOAgent (Stable-Baselines3)",
+    "sees only its own PlanningView",
+], ["begin_step(): one action per car per step", "release_charger(): free work charger when full",
+    "train_marl.py -> checkpoint/ (one file per car)", "scripts/sweep_marl.py: seeds and settings"],
+    X6 + 580, Y6c, "strat", w=360, stereotype="the project's method",
+    note="strategies/marl.py, marl/lints.py, marl/ppo.py")
 package("strat", "6. Strategies  (strategies/)", ["Strategy", "ChargeContext", "AlwaysCharge", "Greedy",
                                               "Centralized", "MARL"])
 
@@ -444,10 +450,11 @@ y_viz = cls("viz", "viz/", [], [
 ], C[4], Y7, "results", stereotype="module")
 y_srz = cls("SimulationResult", "SimulationResult / EVResult", ["single-hub results + site_bills"], [],
             C[0], y_cr + GAP, "results")
-note("runners", "<b>Runners</b><br>run_greedy.py --strategy always,greedy,central<br>"
+note("runners", "<b>Runners</b><br>run_greedy.py --strategy always,greedy,central,marl<br>"
      "&nbsp;&nbsp;(home + work + public; --plot, --animate)<br>"
+     "train_marl.py: train agents, test vs baselines<br>"
      "scripts/sweep_central_vs_greedy.py: parameter sweep<br>"
-     "run_commute.py, run_fleet_demo.py, run_single_ev.py: single hub", C[4], y_viz + GAP, W, 100)
+     "run_commute.py, run_fleet_demo.py, run_single_ev.py: single hub", C[4], y_viz + GAP, W, 116)
 package("results", "7. Results and visualization  (commute.py, metrics.py, recorder.py, viz/)",
         ["CommuteResult", "CommuteEVResult", "StationResult", "TimelineRecorder", "viz", "SimulationResult",
          "runners"])
@@ -458,9 +465,11 @@ y8 = Y3
 y_exp = cls("Experiments", "Experiments", [
     "first sweep: central vs greedy on price",
     "   (season x work fee x chargers x no-home share)",
-], ["scripts/sweep_central_vs_greedy.py -> sweep.csv"], X8, y8, "todo", status="partial",
+    "train Oct 2024 - Jun 2026, test Jul - Oct 2026",
+    "first MARL results vs always / greedy / central",
+], ["scripts/sweep_central_vs_greedy.py -> sweep.csv", "train_marl.py -> evaluation.csv"], X8, y8, "todo", status="partial",
     stereotype="TODO section 11",
-    todo=["train / test split by month", "stress: Jul 2025, Mar 2026, Jan 2026 (81.8c spike)",
+    todo=["PPO: close the gap to the bandit", "stress: Jul 2025, Mar 2026, Jan 2026 (81.8c spike)",
           "several seeds, every baseline, results tables"])
 y_grid = cls("GridLimits", "Grid limits", [
     "site cap P_max: share power among plugged-in cars",
@@ -474,17 +483,22 @@ y_price = cls("StationPricing", "Public station pricing", [
     "price shown and locked at plug-in",
     "later: learning station agents",
 ], [], X8, y_grid + GAP, "todo", status="todo", stereotype="TODO section 9 (now: fixed dataset price)")
-y_env = cls("MultiAgentEnv", "Multi-agent RL environment", [
-    "wraps CommuteSimulation (Gymnasium / PettingZoo)",
-    "obs per driver: PlanningView (public info only)",
-    "action: where, when and how much to charge",
-], ["reset(seed) -> observations", "step(actions) -> obs, rewards, done"],
-    X8, max(y_price + GAP, Y6c), "todo", status="todo", stereotype="TODO section 8")
+y_env = cls("MultiAgentEnv", "ChargingEnv (multi-agent RL environment)", [
+    "wraps CommuteSimulation (PettingZoo parallel style)",
+    "obs per driver: 50 numbers from its PlanningView",
+    "6 actions + mask: wait, charge, public top-up / fill",
+    "one-week episodes, random Mondays and start SOC",
+], ["reset(seed) -> observations, infos", "step(actions) -> obs, rewards, ..., infos"],
+    X8, max(y_price + GAP, Y6c), "todo", status="done", stereotype="TODO section 8",
+    note="marl/env.py, marl/observation.py, marl/training.py")
 y_rew = cls("Reward", "Driver reward", [
-    "-(money + value of time x time)",
-    "- penalty for missing the charge goal",
-], [], X8, y_env + GAP, "todo", status="todo", stereotype="TODO section 8")
-package("todo", "8-11. Still to build",
+    "-(money + value of time x time on public trips)",
+    "- penalties: below the buffer, battery ran flat",
+    "+ energy value, goal credit (so it can learn)",
+    "value of time: cfg.value_of_time (all strategies)",
+], ["reward_parts(outcome, RewardConfig)"], X8, y_env + GAP, "todo", status="done",
+    stereotype="TODO section 8", note="marl/reward.py")
+package("todo", "8-11. RL environment, and what is still to build",
         ["Experiments", "GridLimits", "StationPricing", "MultiAgentEnv", "Reward"])
 
 # ---------------------------------------------------------------- title + legend

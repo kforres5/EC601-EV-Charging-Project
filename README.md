@@ -23,6 +23,13 @@ python run_greedy.py --animate --anim-days 3     # animated GIF per strategy: ho
 python run_greedy.py --sample-drivers --evs 10 --chargers 3 --home-types L2,L2,L1,none
 python run_greedy.py --sample-drivers --seed 3 --evs 12 --chargers 1 --no-home-share 0.3 --days 14 --plot
                                         # crowded work hub + more renters: drivers use public stations
+python run_greedy.py --strategy all     # + the centralized controller
+python run_greedy.py --strategy all --value-of-time 19.4   # drivers' time on public trips costs $19.40/h
+python run_greedy.py --strategy central --central-objective system   # minimize bills incl. demand charges
+python train_marl.py                    # train independent MARL agents (bandit), test vs the baselines
+python train_marl.py --learner ppo      # PPO agents (first: pip install -r requirements-ppo.txt)
+python run_greedy.py --strategy greedy,marl --marl-checkpoint outputs/runX_train-.../checkpoint --plot
+python scripts/sweep_marl.py --seeds 0,1,2 --vary goal_credit=0.25,1   # training seeds + reward sensitivity
 python scripts/build_nhts_commuters.py   # rebuild dataset/derived/nhts_commuters.csv from NHTS
 python -m pytest
 ```

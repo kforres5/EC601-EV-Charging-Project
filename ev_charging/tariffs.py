@@ -176,6 +176,10 @@ class SiteMeter:
         self._block_hours[block] += step.total_seconds() / 3600
         self._steps.append((t, kwh, on_peak))
 
+    def peak_kw(self, t: datetime) -> float:
+        """Highest 15-minute demand recorded so far in t's month."""
+        return self._peak_kw(f"{t.year:04d}-{t.month:02d}")
+
     def _peak_kw(self, key: str) -> float:
         best = 0.0
         for block, kwh in self._blocks.items():

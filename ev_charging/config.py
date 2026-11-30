@@ -283,6 +283,14 @@ class CommuteConfig:
     # buffer, i.e. the battery should never drop below soc_buffer ---
     soc_buffer: float = 0.20
 
+    # --- value of time (A7): $ per hour of the driver's time on a public charging
+    # trip (driving there and back, waiting, charging). Every strategy uses the same
+    # value: greedy and the centralized controller add it to a trip's cost, and it is
+    # in the MARL agents' reward. 0 = drivers only care about money (the default, so
+    # earlier results stay comparable). Suggested: 19.40, USDOT's value of personal
+    # travel time (Benefit-Cost Analysis Guidance 2025, Table A-2, 2023 dollars).
+    value_of_time: float = 0.0
+
     # --- pricing ---
     price_csv: Optional[Path] = EVERSOURCE_CSV
     peak: PeakWindow = field(default_factory=PeakWindow)
@@ -300,6 +308,8 @@ class CommuteConfig:
             raise ValueError("soc_buffer must be in [0, 1)")
         if not 0 < self.charging_efficiency <= 1:
             raise ValueError("charging_efficiency must be in (0, 1]")
+        if self.value_of_time < 0:
+            raise ValueError("value_of_time must be >= 0")
         a, b = self.public_visit_hours
         if not 0 <= a < b <= 24:
             raise ValueError("public_visit_hours must be (start, end) with 0 <= start < end <= 24")

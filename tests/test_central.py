@@ -163,5 +163,35 @@ class TestCentralPrices(unittest.TestCase):
         self.assertFalse(r.ev_results[0].missed_goal)
 
 
+@unittest.skipUnless(HAVE_SCIPY, "scipy not installed")
+class TestCentralOptions(unittest.TestCase):
+    NO_WORK = WorkHubConfig(num_chargers=0)
+
+    def test_value_of_time_prefers_the_fast_station(self):
+        c = cfg(days=1, work=self.NO_WORK, public=(L2_LOT, DC_FAST), value_of_time=19.4)
+        _, r, _, _ = run(c, [("none", SIMPLE_DRIVER)], soc=0.3)
+        e = r.ev_results[0]
+        self.assertEqual(set(e.public_kwh_by_kind), {"DCFC"})     # dearer per kWh, far less time
+        self.assertFalse(e.missed_goal)
+        self.assertAlmostEqual(e.time_cost, e.public_hours * 19.4)
+        _, greedy, _, _ = run(c, [("none", SIMPLE_DRIVER)], soc=0.3, central=False)
+        self.assertEqual(set(greedy.ev_results[0].public_kwh_by_kind), {"DCFC"})
+
+    def test_system_objective_flattens_the_work_peak(self):
+        # work is the cheapest place for everyone; the system objective also pays the hub's demand charge
+        c = CommuteConfig(start=MON, end=MON + timedelta(days=2), public=(),
+                          work=WorkHubConfig(num_chargers=3, driver_price_per_kwh=0.05, daily_limit_hours=None))
+        drivers = [("L2", SIMPLE_DRIVER)] * 3
+        _, by_driver, _, _ = run(c, drivers, soc=0.5)
+        _, by_system, ctl, st = run(c, drivers, soc=0.5, objective="system")
+        self.assertEqual(ctl.failures, 0)
+        self.assertEqual(st.fallback_calls, 0)
+        self.assertGreater(by_driver.peak_work_kw, 7.2 + 1e-6)       # cars charge side by side
+        self.assertLess(by_system.peak_work_kw, by_driver.peak_work_kw)
+        self.assertFalse(any(e.missed_goal for e in by_system.ev_results))
+        with self.assertRaises(ValueError):
+            CentralController(None, objective="profit")
+
+
 if __name__ == "__main__":
     unittest.main()

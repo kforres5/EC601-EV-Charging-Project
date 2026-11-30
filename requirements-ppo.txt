@@ -1,0 +1,5 @@
+# Only for the PPO learner (train_marl.py --learner ppo, and running PPO checkpoints).
+# Installs PyTorch. Everything else, including the LinTS bandit, runs without it.
+-r requirements.txt
+stable-baselines3>=2.3
+sb3-contrib>=2.3    # MaskablePPO: PPO with action masks

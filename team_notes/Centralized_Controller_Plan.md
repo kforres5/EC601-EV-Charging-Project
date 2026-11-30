@@ -185,8 +185,54 @@ when chargers aren't scarce (they find the same cheapest slots). Its value is co
 chargers are scarce it schedules turns, so nobody waits and nobody misses the goal or has to pay
 for public charging. That's the gap the independent learners should try to close.
 
-**Still open:** a "system cost" objective with the sites' demand charges; value of time once
-drivers have one (A7); the diagram and Modeling_Assumptions updates are done.
+**Still open (Nov 11):** a "system cost" objective with the sites' demand charges; value of time
+once drivers have one (A7). Both were added Nov 17, see the next section.
+
+---
+
+## Value of time and the system-cost objective (Nov 17)
+
+**Value of time (A7).** `CommuteConfig.value_of_time` ($/hour, `--value-of-time`, default 0) is the
+cost of a driver's time on a public charging trip. The controller adds it to the objective: both
+detours when a visit starts, and every 15-minute slot at the station. Greedy uses the same value
+(it compares stations on price + time per kWh), and so does the MARL reward. Suggested value:
+$19.40/hour (USDOT, value of personal travel time).
+
+Crowded July fortnight (12 NHTS drivers, 1 work charger, 30% no home charger):
+
+| Value of time | Strategy | $/kWh | Public charging | Hours on public trips | Time cost |
+|---|---|---|---|---|---|
+| $0 | greedy | 0.206 | 18.3 kWh, Level 2 | 3.7 | $0 |
+| $19.40/h | greedy | 0.208 | 21.0 kWh, DC fast | 1.3 | $25.87 |
+| either | central | 0.204 | none | 0 | $0 |
+| either | always-charge | 0.304 | 105.5 kWh, DC fast | 1.8 | $0 / $35.57 |
+
+With time counted, greedy switches from the cheaper Level 2 lot to DC fast: it pays a little more
+per kWh and saves 2.4 hours. Central avoids public charging here either way.
+
+**System-cost objective.** `CentralController(objective="system")`
+(`run_greedy.py --central-objective system`) minimizes the electricity bills instead of what
+drivers pay:
+- energy at each site is priced at what the site pays its utility (supply + delivery; Rate EV-L
+  stations use the lowest load-factor tier), not at the driver fee;
+- each site (work hub, public stations) pays its demand charge on any new monthly peak: one extra
+  variable per site, at least as high as every slot's load and as the peak already recorded this
+  month. It is scaled like the simulation's bills (a one-week run pays a week's share);
+- driver fees drop out: they are payments between drivers and sites, not a cost to the system.
+
+January week, 10 drivers, 3 work chargers (work fee $0.25, below home off-peak $0.27):
+
+| Objective | Work hub peak | Home bills | Site bills | All bills | Drivers pay |
+|---|---|---|---|---|---|
+| drivers (default) | 21.6 kW | $1.17 | $240.86 | $242.03 | $38.09 for 152 kWh ($0.251) |
+| system | 2.0 kW | $50.29 | $141.25 | $191.54 | $67.74 for 248 kWh ($0.273) |
+
+Minimizing what drivers pay sends everyone to work at once (three chargers side by side, 21.6 kW),
+and the hub's demand charge is most of its bill. The system objective spreads work charging thin
+and moves some to homes: total bills fall 21%, drivers pay more per kWh. It also buys earlier
+(248 vs 152 kWh in the week), because thin charging has to start sooner. Site bills include the
+stations' fixed monthly charges. It solves slower: every slot is tied to the peak variable, and
+several solves here hit the 30-second limit (the best plan found is used).
 
 ---
 

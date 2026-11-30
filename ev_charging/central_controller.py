@@ -10,6 +10,12 @@ points at the same controller.
 Decisions (see the plan doc for why):
   1. Objective: what drivers pay (kWh x the price at that site), plus a penalty
      for each kWh below the charge-goal buffer, plus small per-session costs.
+     With a value of time (cfg.value_of_time, A7) a public trip also costs the
+     driver's time: both detours and every slot at the station.
+     objective="system" (optional) minimizes the electricity bills instead: what
+     each site pays its utility per kWh (homes, the work hub, public stations),
+     plus each site's demand charge on any new monthly peak it sets. Driver fees
+     drop out (they are payments between drivers and sites, not a cost).
   2. Prices: only what's posted. Same day-ahead rule as greedy
      (PlanningView.price_forecast): on-peak known through tomorrow, off-peak for
      the month, flat work / public prices.
@@ -49,6 +55,7 @@ Keeping it fast (yes/no variables are what make a MILP slow):
 """
 from __future__ import annotations
 
+import calendar
 import math
 import time as _time
 from collections import defaultdict
@@ -59,6 +66,7 @@ from typing import Optional
 import numpy as np
 
 from .driver import Location
+from .tariffs import EVLRate
 
 _INF = math.inf
 
@@ -149,7 +157,8 @@ class CentralController:
     def __init__(self, fleet, horizon_hours: float = 96.0, time_limit: float = 60.0,
                  mip_gap: float = 0.01, goal_penalty: float = 2.0, work_session_cost: float = 0.01,
                  work_slot_cost: float = 0.001, visit_cost: float = 0.05, drift_kwh: float = 0.05,
-                 public: str = "as_needed", binary_hours: float = 48.0) -> None:
+                 public: str = "as_needed", binary_hours: float = 48.0,
+                 objective: str = "drivers") -> None:
         """fleet: CommuteSimulation.fleet_view(). goal_penalty is $ per kWh below the
         buffer per 15-minute slot (far above any price, so the goal wins when it can).
         Session / slot / visit costs are small tie-breakers that stop pointless
@@ -165,6 +174,9 @@ class CentralController:
         self.drift_kwh = drift_kwh
         if public not in ("as_needed", "always"):
             raise ValueError("public must be 'as_needed' or 'always'")
+        if objective not in ("drivers", "system"):
+            raise ValueError("objective must be 'drivers' or 'system'")
+        self.objective = objective
         self.public = public
         self.binary_hours = binary_hours
         self.plan: Optional[FleetPlan] = None
@@ -249,9 +261,36 @@ class CentralController:
         n, b, r = self.last_size
         p = self.plan
         gap = f", gap {p.gap:.1%}" if p and p.gap is not None else ""
-        return (f"central controller: {self.solves} solves ({why}), {self.failures} failed; "
+        return (f"central controller ({self.objective} objective): {self.solves} solves ({why}), "
+                f"{self.failures} failed; "
                 f"{self.solve_seconds:.1f} s total, slowest {self.max_solve_seconds:.1f} s; "
                 f"last model {n} variables ({b} yes/no), {r} constraints{gap}")
+
+    # ---------------------------------------------------------- prices
+    def _price(self, view, site, t: datetime) -> float:
+        """$/kWh (grid side) the objective counts for charging at `site` at t."""
+        if self.objective == "drivers":
+            return view.price_forecast(site, t)
+        price = view.price_forecast(site, t, utility=True)      # what the site pays
+        if isinstance(site.rate, EVLRate) and self.fleet.cfg.include_delivery:
+            tier = site.rate.tiers[0]       # low-use station: lowest load-factor tier
+            price += tier.on_peak_delivery if site.is_on_peak(t) else tier.off_peak_delivery
+        return price
+
+    def _demand(self, site, now: datetime) -> tuple[float, float]:
+        """($ per kW of new monthly peak, kW already billed or free) for a site.
+        Scaled like the simulation's bills: a run covering part of a month pays
+        that share of the demand charge (cfg.prorate_fixed_charges)."""
+        cfg = self.fleet.cfg
+        rate = site.rate
+        if isinstance(rate, EVLRate):
+            per_kw, free = rate.tiers[0].demand_charge, 0.0
+        else:
+            per_kw, free = rate.demand_charge, rate.demand_threshold_kw
+        if cfg.prorate_fixed_charges:
+            month_hours = calendar.monthrange(now.year, now.month)[1] * 24.0
+            per_kw *= min(1.0, (cfg.end - cfg.start).total_seconds() / 3600 / month_hours)
+        return per_kw, max(free, site.meter.peak_kw(now))
 
     # ---------------------------------------------------------- the MILP
     def _solve(self, now: datetime, public_for: set[str]) -> Optional[FleetPlan]:
@@ -269,6 +308,9 @@ class CentralController:
         stations = fv.public_stations
         m = _Model()
 
+        vot = cfg.value_of_time
+        system = self.objective == "system"
+        load_at = defaultdict(list)             # (site name, k) -> [kWh vars] (system objective)
         work_on_at = defaultdict(list)          # k -> [on vars]
         occ_at = defaultdict(list)              # (station, k) -> [occ vars]
         busy = defaultdict(int)                 # (station, k) -> cars already on a visit there
@@ -309,7 +351,7 @@ class CentralController:
             if home is not None:
                 for k, t in enumerate(times):
                     if home_hours[k] > 0:
-                        price = view.price_forecast(home, t) / eff
+                        price = self._price(view, home, t) / eff
                         h[k] = m.var(ub=p_home * home_hours[k], cost=price + 1e-6 * k)
 
             # ---- work
@@ -329,7 +371,8 @@ class CentralController:
                         prev_on = None
                         continue
                     on[k] = choice(k, self.work_slot_cost)
-                    w[k] = m.var(ub=p_work * hours, cost=view.price_forecast(work, t) / eff + 1e-6 * k)
+                    w[k] = m.var(ub=p_work * hours, cost=self._price(view, work, t) / eff + 1e-6 * k)
+                    load_at[(work.name, k)].append(w[k])
                     m.row([(w[k], 1.0), (on[k], -p_work * hours)], ub=0.0)
                     start = choice(k, self.work_session_cost)
                     terms = [(on[k], 1.0), (start, -1.0)]
@@ -378,15 +421,15 @@ class CentralController:
                                  and visit_from <= times[k - 1].hour < visit_to)
                     if not can_leave and occ[j][k - 1] is None:
                         continue
-                    occ[j][k] = choice(k)
-                    p_pub[j][k] = m.var(ub=power, cost=st.flat_price / eff if st.flat_price is not None
-                                        else view.price_forecast(st, times[k]) / eff)
+                    occ[j][k] = choice(k, vot * sh)                  # the driver's time at the station
+                    p_pub[j][k] = m.var(ub=power, cost=self._price(view, st, times[k]) / eff)
+                    load_at[(st.name, k)].append(p_pub[j][k])
                     m.row([(p_pub[j][k], 1.0), (occ[j][k], -power)], ub=0.0)
                     terms = [(occ[j][k], 1.0)]
                     if occ[j][k - 1] is not None:
                         terms.append((occ[j][k - 1], -1.0))
                     if can_leave:
-                        go[j][k] = choice(k, self.visit_cost)
+                        go[j][k] = choice(k, self.visit_cost + vot * 2 * st.detour.total_seconds() / 3600)
                         terms.append((go[j][k], -1.0))
                         stretch_go[stretch[k]].append(go[j][k])
                     m.row(terms, ub=0.0)
@@ -433,6 +476,16 @@ class CentralController:
                 vars_ = occ_at.get((st.name, k), [])
                 if vars_:
                     m.row([(v, 1.0) for v in vars_], ub=max(0, n_ch - busy[(st.name, k)]))
+
+        if system:      # demand charge: pay for any new monthly peak (15-minute slots)
+            for site in [work] + list(stations):
+                per_kw, floor_kw = self._demand(site, now)
+                slots = [k for k in range(n) if load_at.get((site.name, k))]
+                if per_kw <= 0 or not slots:
+                    continue
+                peak = m.var(lb=floor_kw, ub=_INF, cost=per_kw)
+                for k in slots:
+                    m.row([(v, 1.0 / (eff * sh)) for v in load_at[(site.name, k)]] + [(peak, -1.0)], ub=0.0)
 
         self.last_size = m.size
         t0 = _time.perf_counter()
