@@ -39,6 +39,8 @@ class Site:
     public_kind: Optional[str] = None       # "L2" or "DCFC"
     detour: timedelta = timedelta(0)        # one-way drive from home
     detour_miles: float = 0.0               # one-way distance from home
+    way_home_detour: timedelta = timedelta(0)   # extra time for a stop on the way home (from work or a trip)
+    way_home_detour_miles: float = 0.0          # extra distance for that stop
     max_dwell: Optional[timedelta] = None
     meter: SiteMeter = field(default_factory=SiteMeter)   # billed for work and public sites
     p_max_kw: Optional[float] = None        # grid connection limit (grid-side kW); None = uncapped
@@ -72,7 +74,8 @@ class Site:
 def supply_schedule(cfg: CommuteConfig, customer_class: str) -> PriceSchedule:
     peak = cfg.peak_for(customer_class)
     if cfg.price_csv is not None:
-        return EversourcePriceSchedule(cfg.price_csv, customer_class, peak)
+        return EversourcePriceSchedule(cfg.price_csv, customer_class, peak,
+                                       holidays=cfg.holidays, holiday_prices=cfg.holiday_prices)
     return FlatTOUPriceSchedule(cfg.fallback_on_peak_price, cfg.fallback_off_peak_price, peak)
 
 
@@ -138,6 +141,8 @@ def build_public_site(cfg: CommuteConfig, p: PublicStationConfig) -> Site:
         supply=supply, utility=_utility(supply, rate, cfg.include_delivery), rate=rate,
         flat_price=price, public_kind=p.kind,
         detour=timedelta(minutes=p.detour_minutes), detour_miles=p.detour_miles,
+        way_home_detour=timedelta(minutes=p.way_home_extra_minutes),
+        way_home_detour_miles=p.way_home_extra_miles,
         max_dwell=timedelta(minutes=p.max_dwell_minutes),
         p_max_kw=p.p_max_kw,
         fixed_cost_per_day=p.num_chargers * p.fixed_cost_per_charger_year / 365,

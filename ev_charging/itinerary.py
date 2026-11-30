@@ -1,15 +1,22 @@
 """A driver's day plus any detours to public charging stations.
 
-DriverProfile (driver.py) is the fixed weekday routine. An Itinerary adds Visits
-on top of it: while the car is at home, the driver can drive to a public
-station, charge, and drive back:
+DriverProfile (driver.py) is the routine (commute, errands). An Itinerary adds
+Visits on top of it, of two kinds:
 
+  from home (origin HOME): while the car is at home, drive to a station, charge,
+  drive back:
     home --(detour)--> station [arrive .. depart] --(detour)--> home
 
-A visit must fit inside a stretch at home: the driver has to be back before
-the routine says they leave home again (CommuteSimulation checks this when it
-books the visit). So a visit only ever replaces "home" time and never moves
-the commute.
+  on the way home from work or a trip (origin WORK or ERRAND): leaving work (or an
+  errand / weekend trip), stop at a station near the route, charge, then drive the
+  rest of the way home:
+    work --(half the extra)--> station [arrive .. depart] --(drive home + half the extra)--> home
+  The station's way_home_detour is the *extra* time over driving straight home.
+
+Either way the driver has to be back home before the routine next takes the car
+away (CommuteSimulation checks this when it books the visit). A from-home visit
+replaces home time; a way-home visit replaces the drive home and delays getting
+home. Visit pieces override the routine's pieces while the visit lasts.
 
 The car leaves the station once it has added visit.target_kwh, or at
 visit.latest_depart, whichever comes first. Until it leaves, the itinerary
@@ -33,17 +40,34 @@ _LOOKAHEAD_DAYS = 8
 @dataclass
 class Visit:
     station: "Site"
-    leave: datetime                 # leaves home
+    leave: datetime                 # leaves home (or work, for a way-home stop)
     target_kwh: float               # battery-side kWh to add at the station
     latest_depart: datetime         # must leave the station by this time
     planned_depart: datetime        # current estimate of when it leaves the station
     depart: Optional[datetime] = None   # set when it actually leaves
     charged_kwh: float = 0.0
     waited_hours: float = 0.0
+    origin: Location = Location.HOME    # HOME: a trip from home; WORK / ERRAND: a stop on the way home
+    # Driving before and after the stay. None -> from home: the station's detour both ways.
+    out_time: Optional[timedelta] = None
+    out_miles: Optional[float] = None
+    back_time: Optional[timedelta] = None
+    back_miles: Optional[float] = None
+    routine_time: timedelta = timedelta(0)   # driving the routine had anyway (way home: the commute)
+
+    def __post_init__(self) -> None:
+        if self.out_time is None:
+            self.out_time = self.station.detour
+        if self.out_miles is None:
+            self.out_miles = self.station.detour_miles
+        if self.back_time is None:
+            self.back_time = self.station.detour
+        if self.back_miles is None:
+            self.back_miles = self.station.detour_miles
 
     @property
     def arrive(self) -> datetime:
-        return self.leave + self.station.detour
+        return self.leave + self.out_time
 
     @property
     def end_of_stay(self) -> datetime:
@@ -51,19 +75,21 @@ class Visit:
 
     @property
     def back(self) -> datetime:
-        return self.end_of_stay + self.station.detour
+        """Back home."""
+        return self.end_of_stay + self.back_time
 
     @property
     def duration_hours(self) -> float:
-        """Hours away from home on this visit, out and back. Uses planned_depart
-        until the car actually leaves the station."""
-        return (self.back - self.leave).total_seconds() / 3600
+        """Hours this visit adds to the driver's day: out, the stay and back, minus
+        driving the routine had anyway (a way-home stop: the commute). Uses
+        planned_depart until the car actually leaves the station."""
+        return (self.back - self.leave - self.routine_time).total_seconds() / 3600
 
     def pieces(self) -> list[tuple[datetime, datetime, Location, float]]:
         """(start, end, location, miles) for the trip out, the stay and the trip back."""
-        return [(self.leave, self.arrive, Location.DRIVING, self.station.detour_miles),
+        return [(self.leave, self.arrive, Location.DRIVING, self.out_miles),
                 (self.arrive, self.end_of_stay, Location.PUBLIC, 0.0),
-                (self.end_of_stay, self.back, Location.DRIVING, self.station.detour_miles)]
+                (self.end_of_stay, self.back, Location.DRIVING, self.back_miles)]
 
 
 class Itinerary:
@@ -76,9 +102,9 @@ class Itinerary:
         """The routine's pieces touching [start, end), with miles per piece."""
         d = start.date()
         while datetime.combine(d, time()) < end:
-            for s, e, loc in self.driver.segments(d):
+            for s, e, loc, miles in self.driver.pieces(d):
                 if e > start and s < end:
-                    yield s, e, loc, (self.driver.trip_miles if loc is Location.DRIVING else 0.0)
+                    yield s, e, loc, miles
             d += timedelta(days=1)
 
     def pieces(self, start: datetime, end: datetime) -> Iterator[tuple[datetime, datetime, Location, float, float]]:
@@ -90,23 +116,35 @@ class Itinerary:
                 yield piece
 
     def _all_pieces(self, start: datetime, end: datetime):
-        visit_pieces = [p for v in self.visits if v.back > start and v.leave < end
-                        for p in v.pieces() if p[1] > p[0]]
-        for s, e, loc, miles in self._base(start, end):
+        """The routine's pieces with every visit laid over them: while a visit lasts
+        (leave .. back), its pieces replace the routine's. Clipped routine pieces keep
+        their full length, so their miles are prorated."""
+        visits = sorted((v for v in self.visits if v.back > start and v.leave < end), key=lambda v: v.leave)
+        if not visits:
+            for s, e, loc, miles in self._base(start, end):
+                yield s, e, loc, miles, (e - s).total_seconds()
+            return
+        lo = min(start, visits[0].leave)
+        hi = max(end, visits[-1].back)
+        base = list(self._base(lo, hi))
+        out = []
+        for s, e, loc, miles in base:
             full = (e - s).total_seconds()
-            if loc is not Location.HOME or not visit_pieces:
-                yield s, e, loc, miles, full
-                continue
             cursor = s
-            for vs, ve, vloc, vmiles in sorted(visit_pieces):
-                if ve <= s or vs >= e:
+            for v in visits:
+                if v.back <= cursor or v.leave >= e:
                     continue
-                if vs > cursor:
-                    yield cursor, vs, Location.HOME, 0.0, full
-                yield max(vs, s), min(ve, e), vloc, vmiles, (ve - vs).total_seconds()
-                cursor = max(cursor, min(ve, e))
+                if v.leave > cursor:
+                    out.append((cursor, v.leave, loc, miles, full))
+                cursor = max(cursor, min(v.back, e))
             if cursor < e:
-                yield cursor, e, Location.HOME, 0.0, full
+                out.append((cursor, e, loc, miles, full))
+        for v in visits:
+            for p in v.pieces():
+                if p[1] > p[0]:
+                    out.append((*p, (p[1] - p[0]).total_seconds()))
+        out.sort(key=lambda p: p[0])
+        yield from out
 
     # -------------------------------------------------------------- queries
     def location_at(self, t: datetime) -> Location:
@@ -138,7 +176,7 @@ class Itinerary:
         """Hours of [start, end) spent on public-station visits (detours included)."""
         total = 0.0
         for v in self.visits:
-            lo, hi = max(v.leave, start), min(v.back, end)
+            lo, hi = max(v.leave, start), min(v.back - v.routine_time, end)
             if hi > lo:
                 total += (hi - lo).total_seconds() / 3600
         return total
@@ -146,6 +184,10 @@ class Itinerary:
     def visit_time_cost(self, start: datetime, end: datetime) -> float:
         """Dollar value of the time spent on visits in [start, end)."""
         return self.driver.time_cost(self.visit_hours(start, end))
+
+    def arrive_home(self, d: date) -> Optional[datetime]:
+        """When the routine's evening commute gets home on day d (None on days off)."""
+        return self.driver.arrive_home(d)
 
     def next_home_departure(self, t: datetime) -> datetime:
         """When the routine next takes the car away from home, after t."""

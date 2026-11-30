@@ -38,24 +38,52 @@ class PeakWindow:
 
     Default: Eversource Connecticut time-of-use peak, weekdays 12:00-20:00
     (Rate 7 residential and Rate 27 small business; the CSV is Eversource CT
-    Variable Peak Pricing). Weekends are off-peak all day. Whether holidays
-    count as off-peak is unconfirmed; list them in `holidays` once known.
+    Variable Peak Pricing). Weekends are off-peak all day. The tariffs name no
+    holidays, so holidays are ordinary weekdays here (`holidays` stays empty;
+    holiday *prices* are handled by CommuteConfig.holiday_prices).
+    `daylight_shift_hours` moves the window during US daylight saving time: the
+    large C&I rates (Rate 56 / 58) are on-peak 12:00-20:00 in standard time and
+    13:00-21:00 in daylight time (LARGE_CI_PEAK).
     """
-    start_hour: int = 12         # inclusive
-    end_hour: int = 20           # exclusive
+    start_hour: int = 12         # inclusive (standard time)
+    end_hour: int = 20           # exclusive (standard time)
     weekdays_only: bool = True
     holidays: tuple[date, ...] = ()
+    daylight_shift_hours: int = 0
 
     def __post_init__(self) -> None:
         if not (0 <= self.start_hour < self.end_hour <= 24):
             raise ValueError("need 0 <= start_hour < end_hour <= 24")
+        if not 0 <= self.end_hour + self.daylight_shift_hours <= 24 or self.daylight_shift_hours < 0:
+            raise ValueError("daylight_shift_hours must keep the window inside the day")
+
+    @property
+    def reference_hour(self) -> int:
+        """An hour that is on-peak in both standard and daylight time."""
+        return self.start_hour + self.daylight_shift_hours
 
     def is_on_peak(self, t: datetime) -> bool:
         if self.weekdays_only and t.weekday() >= 5:
             return False
         if t.date() in self.holidays:
             return False
-        return self.start_hour <= t.hour < self.end_hour
+        shift = self.daylight_shift_hours if self.daylight_shift_hours and is_us_daylight_time(t) else 0
+        return self.start_hour + shift <= t.hour < self.end_hour + shift
+
+
+def is_us_daylight_time(t: datetime) -> bool:
+    """US daylight saving time: 2 a.m. on the second Sunday of March to 2 a.m. on the
+    first Sunday of November (clock time, no time zones in the simulation)."""
+    begin = datetime.combine(_nth_weekday(t.year, 3, 6, 2), datetime.min.time()).replace(hour=2)
+    end = datetime.combine(_nth_weekday(t.year, 11, 6, 1), datetime.min.time()).replace(hour=2)
+    return begin <= t < end
+
+
+# Eversource CT large C&I time-of-use (Rate 58, and Rate 56 for 350-1,000 kW): on-peak
+# weekdays 12:00-20:00 in standard time, 13:00-21:00 in daylight time. Used for the
+# large C&I and Last Resort supply prices (the DC fast station buys large C&I supply).
+LARGE_CI_PEAK = PeakWindow(start_hour=12, end_hour=20, daylight_shift_hours=1)
+HOLIDAY_PRICE_RULES = ("posted", "previous_day")
 
 
 def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
@@ -265,19 +293,25 @@ PUBLIC_KINDS = ("L2", "DCFC")
 
 @dataclass(frozen=True)
 class PublicStationConfig:
-    """A public charging station drivers can detour to from home.
+    """A public charging station drivers can detour to from home, or stop at on the
+    way home from work.
 
     Drivers pay the posted price (None -> the dataset's typical price for its kind:
     L2 $0.39, DC fast $0.485). The station pays its own utility bill: Rate 27 for a
     Level 2 lot, Rate EV-L (the EV charging station rate) for DC fast.
-    Detour times/distances are placeholders until we place stations on a map (A7).
+    Detours are Boston medians (A7): from home to the nearest public site of that
+    kind, and the extra driving for a stop on the way home from work.
     """
     name: str = "public-l2"
     kind: str = "L2"                           # "L2" or "DCFC"
-    num_chargers: int = 2
+    num_chargers: int = 4                      # median ports per Boston-area site (AFDC)
     charger_kw: float = 7.2
-    detour_minutes: int = 5                    # one way, from home
-    detour_miles: float = 1.0                  # one way, from home
+    # Detours (road miles / minutes), from Boston: AFDC public stations around Boston and
+    # homes spread over Boston's neighborhoods (scripts/build_boston_stations.py).
+    detour_minutes: int = 2                    # one way, from home to the nearest public L2 site
+    detour_miles: float = 0.34
+    way_home_extra_minutes: int = 1            # extra for a stop on the way home from work
+    way_home_extra_miles: float = 0.2
     # Longest stay. Public L2: 4 h (84% of Palo Alto public L2 sessions end within 4 h;
     # median 2.3 h). DC fast: 45 min.
     max_dwell_minutes: int = 240
@@ -296,6 +330,8 @@ class PublicStationConfig:
             raise ValueError("num_chargers must be >= 1")
         if self.detour_minutes <= 0 or self.detour_miles < 0:
             raise ValueError("detour_minutes must be > 0 and detour_miles >= 0")
+        if self.way_home_extra_minutes < 0 or self.way_home_extra_miles < 0:
+            raise ValueError("way_home_extra_minutes and way_home_extra_miles must be >= 0")
         if self.max_dwell_minutes <= 0:
             raise ValueError("max_dwell_minutes must be > 0")
         if self.customer_class is None:
@@ -320,8 +356,8 @@ class PublicStationConfig:
 def default_public_stations() -> tuple[PublicStationConfig, ...]:
     return (
         PublicStationConfig(),
-        PublicStationConfig(name="public-dcfc", kind="DCFC", num_chargers=2, charger_kw=150.0,
-                            detour_minutes=10, detour_miles=3.0, max_dwell_minutes=45),
+        PublicStationConfig(name="public-dcfc", kind="DCFC", num_chargers=4, charger_kw=150.0,
+                            detour_minutes=6, detour_miles=1.06, max_dwell_minutes=45),
     )
 
 
@@ -362,9 +398,17 @@ class CommuteConfig:
     prorate_fixed_charges: bool = True
     fallback_on_peak_price: float = 0.35              # used only when price_csv is None
     fallback_off_peak_price: float = 0.15
-    # Classes whose on-peak hours differ from `peak`,
-    # e.g. (("large_commercial", PeakWindow(start_hour=..., end_hour=...)),)
-    peak_overrides: tuple[tuple[str, PeakWindow], ...] = ()
+    # Classes whose on-peak hours differ from `peak`: large C&I and Last Resort follow the
+    # large C&I time-of-use window (LARGE_CI_PEAK, shifted an hour in daylight time).
+    peak_overrides: tuple[tuple[str, PeakWindow], ...] = (
+        ("large_commercial", LARGE_CI_PEAK), ("last_resort", LARGE_CI_PEAK))
+    # Holidays (New Year's, Memorial Day, July 4, Labor Day, Thanksgiving, Christmas). The
+    # tariffs give holidays no special hours, so they keep the weekday on-peak window.
+    # holiday_prices (team decision Nov 30): "posted" = the price Eversource posted for the
+    # holiday, and the last weekday's on-peak price only when the CSV has no row for it
+    # (e.g. July 4 and Labor Day 2025); "previous_day" = always the last weekday's.
+    holidays: tuple[date, ...] = field(default_factory=lambda: standard_holidays(range(2024, 2028)))
+    holiday_prices: str = "posted"
 
     def peak_for(self, customer_class: str) -> PeakWindow:
         return dict(self.peak_overrides).get(customer_class, self.peak)
@@ -388,6 +432,8 @@ class CommuteConfig:
             raise ValueError("public station names must be unique and not 'work'")
         if not {c for c, _ in self.peak_overrides} <= set(CUSTOMER_CLASSES):
             raise ValueError(f"peak_overrides keys must be in {CUSTOMER_CLASSES}")
+        if self.holiday_prices not in HOLIDAY_PRICE_RULES:
+            raise ValueError(f"holiday_prices must be one of {HOLIDAY_PRICE_RULES}")
 
 
 def assign_home_chargers(n: int, shares: dict[str, float]) -> list[str]:

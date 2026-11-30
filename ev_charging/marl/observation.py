@@ -72,6 +72,7 @@ class Observation:
     below_buffer_kwh: float
     ref_price: float                    # cheapest price this driver can regularly get, $/kWh
     on_visit: bool                      # on a public charging trip right now
+    value_of_time: float = 0.0          # this driver's $/hour on public trips (A7)
     visits: dict = field(default_factory=dict)    # action -> (station name, kWh to add)
 
     def named(self) -> dict[str, float]:
@@ -193,9 +194,11 @@ class Observer:
                      cheaper_later=(price - min(prices[:stay])) / PRICE_SCALE,
                      urgency=min(1.0, gap / max(power * max(leave_h, step_h), 1e-9)))
 
-        # public stations (only from home, inside visiting hours, with time to get back)
+        # public stations (from home, or a stop on the way home from work or a trip; inside
+        # visiting hours, with time to get back)
         visits: dict = {}
-        if loc is Location.HOME and visit is None and view.public_stations and room > 1e-9:
+        from_here = loc is Location.HOME or view.heading_home_now
+        if from_here and visit is None and view.public_stations and room > 1e-9:
             for kind, tag, a_top, a_fill in _KINDS:
                 stations = [st for st in view.public_stations if st.public_kind == kind]
                 if not stations:
@@ -206,17 +209,16 @@ class Observer:
                 if window is None:
                     continue
                 arrive, latest = window
-                one_way = st.detour_miles * ev.kwh_per_mile
+                trip_h, trip_miles = view.visit_trip(st)
+                one_way = trip_miles * ev.kwh_per_mile / 2
                 deliverable = view.power_kw(st) * (latest - arrive).total_seconds() / 3600
                 fill = min(room + one_way, deliverable)
                 top = min(fill, max(self.min_visit_kwh, need48 + below + 2 * one_way))
                 if fill < self.min_visit_kwh:
                     continue
                 extra = (st.flat_price - ref) / view.efficiency
-                detours_h = 2 * st.detour.total_seconds() / 3600
-
                 def trip_cost(kwh):     # extra dollars over the reference price + the driver's time
-                    hours = detours_h + kwh / max(view.power_kw(st), 1e-9)
+                    hours = trip_h + kwh / max(view.power_kw(st), 1e-9)
                     return extra * kwh + view.value_of_time * hours
 
                 f.update({f"{tag}_ok": 1.0, f"{tag}_fill_kwh": fill / KWH_SCALE,
@@ -238,4 +240,5 @@ class Observer:
 
         return Observation(vector=np.fromiter(f.values(), dtype=np.float32, count=OBS_SIZE),
                            mask=mask, gap_kwh=gap, below_buffer_kwh=below, ref_price=ref,
-                           on_visit=visit is not None, visits=visits)
+                           on_visit=visit is not None, visits=visits,
+                           value_of_time=view.value_of_time)

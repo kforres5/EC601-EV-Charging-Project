@@ -16,11 +16,13 @@ Plan (re-made every day, and whenever things didn't go as planned):
      earliest slot (tie_break="earliest") or the latest ("latest").
      The battery never goes above the car's required_soc.
   3. Charge what the plan says for the current step.
-     (With a value of time, cfg.value_of_time, "cheapest station" in step 4 means
+     (With a value of time, the driver's own or cfg.value_of_time, "cheapest station" in step 4 means
      price plus the driver's time for the trip, per kWh.)
   4. Public charging: if home + work can't keep the buffer and the first dip is
-     within `public_lookahead_hours`, book a public visit now (only possible from
-     home). Pick the cheapest station that can deliver what's missing over the
+     within `public_lookahead_hours`, book a public visit now: from home, or as a
+     stop on the way home in the last step at work or on a trip (then the
+     look-ahead counts from when the driver would get home, view.lookahead_from).
+     Pick the cheapest station that can deliver what's missing over the
      next `public_lookahead_hours` (plus the detour) before the driver must be
      home again, and fill up there toward everything the horizon is missing; if
      no station can, the one that delivers the most. Public L2 ($0.39) beats DC
@@ -115,7 +117,7 @@ class Greedy(Strategy):
         plan = self._current_plan(ev, view)
         if plan.unmet_kwh <= _EPS or plan.first_unmet is None:
             return None
-        if plan.first_unmet - view.now > self.public_lookahead:
+        if plan.first_unmet - view.lookahead_from > self.public_lookahead:
             return None          # not urgent yet; work or a later visit may cover it
         room = max(0.0, view.cap_kwh - ev.soc * ev.battery_kwh)
         urgent = plan.unmet_before(plan.first_unmet + self.public_lookahead)
@@ -125,12 +127,13 @@ class Greedy(Strategy):
             if window is None:
                 continue
             arrive, latest = window
-            detour_kwh = 2 * st.detour_miles * ev.kwh_per_mile
+            trip_h, trip_miles = view.visit_trip(st)      # from home, or a stop on the way home
+            detour_kwh = trip_miles * ev.kwh_per_mile
             deliverable = view.power_kw(st) * (latest - arrive).total_seconds() / 3600
             target = min(room, plan.unmet_kwh + detour_kwh, deliverable)
             enough = deliverable >= min(room, urgent + detour_kwh) - _EPS
             # price per kWh, plus the driver's time for the trip (detours + charging) per kWh
-            hours = 2 * st.detour.total_seconds() / 3600 + target / max(view.power_kw(st), _EPS)
+            hours = trip_h + target / max(view.power_kw(st), _EPS)
             per_kwh = st.flat_price + view.value_of_time * hours / max(target, _EPS)
             key = (True, -per_kwh) if enough else (False, deliverable)
             if best is None or key > best[0]:

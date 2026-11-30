@@ -22,3 +22,7 @@ eversource_rate_ev-l.csv: Eversource Rate EV-L (Large Electric Vehicle Charging 
 eversource_summary_of_electric_rates.csv: Eversource CT Summary of Connecticut Electric Rates
 
 derived/nhts_commuters.csv: built from driver_data/trip.csv by scripts/build_nhts_commuters.py. One weekday commuter per row who drove straight from home to work: work start and end times, one-way commute miles and minutes, NHTS trip weight, census division (1 = New England). Used by ev_charging/nhts.py.
+
+derived/nhts_errand_days.csv: built from driver_data/person.csv and trip.csv by scripts/build_nhts_errands.py. One NHTS 2022 person-day per row for workers who drive: day type (weekday_evening = car trips after getting home from work; saturday; sunday), household and person id, census division, person weight, and the day's car trip chains from home as start/minutes away/driving minutes/miles separated by "|" (empty = no car trips). Used by ev_charging/errands.py (--errands).
+
+derived/boston_public_chargers.csv: public, open electric charging stations in Massachusetts from the US DOE Alternative Fuels Data Center (AFDC) station API (developer.nlr.gov, fetched Nov 30 2026), grouped into sites (ports within ~100 m), kept within 20 miles of downtown Boston: latitude, longitude, Level 2 ports, DC fast ports, city. scripts/build_boston_stations.py (--fetch re-downloads; needs an API key, DEMO_KEY works) turns it into the detour distances in PublicStationConfig.

@@ -57,7 +57,8 @@ def _central(a, sim):
     from ev_charging.strategies.centralized import CentralizedStrategy
     controller = CentralController(sim.fleet_view(), horizon_hours=a.horizon,
                                    time_limit=a.solver_time_limit, public=a.central_public,
-                                   objective=a.central_objective)
+                                   objective=a.central_objective,
+                                   home_visits=getattr(a, "central_home_visits", False))
     return CentralizedStrategy(controller)
 
 
@@ -141,13 +142,19 @@ def add_scenario_options(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--home-types", default=None,
                     help="comma list of L2/L1/none per driver (overrides the mix)")
     ap.add_argument("--no-public", action="store_true", help="no public stations")
-    ap.add_argument("--public-l2", type=int, default=2, help="chargers at the public L2 lot (0 = none)")
-    ap.add_argument("--public-dcfc", type=int, default=2, help="chargers at the DC fast station (0 = none)")
+    ap.add_argument("--public-l2", type=int, default=4,
+                    help="chargers at the public L2 lot (0 = none; 4 = median Boston-area site)")
+    ap.add_argument("--public-dcfc", type=int, default=4,
+                    help="chargers at the DC fast station (0 = none; 4 = median Boston-area site)")
     ap.add_argument("--l2-price", type=float, default=None, help="public L2 $/kWh (default: dataset)")
     ap.add_argument("--dcfc-price", type=float, default=None, help="DC fast $/kWh (default: dataset)")
     ap.add_argument("--sample-drivers", action="store_true",
                     help="give each driver a real NHTS 2022 commuter's schedule")
     ap.add_argument("--region", choices=["us", "new-england"], default="us")
+    ap.add_argument("--errands", action=argparse.BooleanOptionalAction, default=True,
+                    help="drivers also make real NHTS 2022 errands and weekend trips (a different "
+                         "random draw per driver and day; --region applies). On by default; "
+                         "--no-errands = the plain commute routine")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--horizon", type=float, default=96,
                     help="greedy / central planning horizon (hours); 96 h lets a Friday plan see Monday")
@@ -155,6 +162,9 @@ def add_scenario_options(ap: argparse.ArgumentParser) -> None:
                     help="central: seconds per solve (keeps the best plan found)")
     ap.add_argument("--central-public", choices=["as_needed", "always"], default="as_needed",
                     help="central: offer public stations only to cars that need them (faster) or to all")
+    ap.add_argument("--central-home-visits", action="store_true",
+                    help="central: also plan separate trips to a station from home (default: only "
+                         "stops on the way home from work or a trip)")
     ap.add_argument("--central-objective", choices=["drivers", "system"], default="drivers",
                     help="central: minimize what drivers pay, or the electricity bills of homes and "
                          "sites including the sites' demand charges")
@@ -203,6 +213,10 @@ def drivers_for(a, cfg: CommuteConfig):
     else:
         from ev_charging.driver import DriverProfile
         profiles = [DriverProfile()] * a.evs
+    if getattr(a, "errands", False):
+        from ev_charging.errands import errand_models
+        models = errand_models(a.evs, seed=a.seed, region="new-england" if a.region == "new-england" else None)
+        profiles = [replace(p, errands=m) for p, m in zip(profiles, models)]
     return list(zip(profiles, types))
 
 
@@ -269,44 +283,53 @@ def print_result(r: CommuteResult) -> None:
         if not es:
             continue
         kwh = sum(e.energy_kwh for e in es)
-        cost = sum(e.cost for e in es)
+        cost = sum(e.energy_cost for e in es)
         work = sum(e.work_kwh for e in es)
         public = sum(e.public_kwh for e in es)
         hours = sum(e.public_hours for e in es)
+        visits = sum(e.public_visits for e in es)
+        way_home = sum(e.way_home_visits for e in es)
         missed = sum(e.missed_goal for e in es)
         share = lambda x: f"{x / kwh if kwh else 0:.0%}"
         print(f"    {t:>4} ({len(es)}): ${cost:.2f} for {kwh:.1f} kWh "
               f"(${cost / kwh if kwh else 0:.3f}/kWh; {share(work)} at work, {share(public)} public, "
-              f"{hours:.1f} h on public trips), {missed}/{len(es)} missed the goal")
+              f"{visits} public visits, {way_home} on the way home, {hours:.1f} h), "
+              f"{missed}/{len(es)} missed the goal")
     at = f" at {r.peak_home_at:%a %H:%M}" if r.peak_home_at else ""
-    print(f"  Drivers paid ${r.total_cost:.2f}. Peak load: all homes {r.peak_home_kw:.1f} kW{at}, "
+    print(f"  Drivers paid ${r.total_cost:.2f} (energy ${r.energy_cost:.2f} + fixed fees "
+          f"${r.total_cost - r.energy_cost:.2f}: home L2 charger, public station share). Peak load: all homes {r.peak_home_kw:.1f} kW{at}, "
           f"work hub {r.peak_work_kw:.1f} kW")
     for b in r.work_bills:
         print(f"  Work hub bill {b.month} ({b.hours_covered / 24:.0f} days): {b.energy_kwh:.1f} kWh, "
               f"peak {b.peak_kw:.1f} kW | supply ${b.supply_cost:.2f}, delivery ${b.delivery_cost:.2f}, "
               f"demand ${b.demand_cost:.2f}, customer ${b.customer_cost:.2f} -> ${b.total:.2f}")
-    print(f"  Work hub: fees ${r.work_revenue:.2f} - bill ${r.work_site_cost:.2f} = margin ${r.work_margin:.2f}")
+    print(f"  Work hub: fees ${r.work_revenue:.2f} - bill + network/maintenance ${r.work_site_cost:.2f} "
+          f"= margin ${r.work_margin:.2f}" + (f"; over its {r.config.work.p_max_kw:g} kW grid cap "
+          f"{r.work_capped_hours:.1f} h ({r.work_curtailed_kwh:.1f} kWh held back)"
+          if r.config.work.p_max_kw is not None else ""))
     for st in r.stations:
         demand = sum(b.demand_cost for b in st.bills)
         tiers = ", ".join(f"EV-L tier {b.tier}" for b in st.bills if b.tier)
-        print(f"  Public {st.name}: {st.energy_kwh:.1f} kWh at ${st.price:.3f}, peak {st.peak_kw:.0f} kW | "
-              f"revenue ${st.revenue:.2f} - bill ${st.site_cost:.2f} (demand ${demand:.2f}"
+        print(f"  Public {st.name}: {st.energy_kwh:.1f} kWh at ${st.price:.3f}, peak {st.peak_kw:.0f} kW, "
+              f"chargers in use {st.utilization:.0%} of the time | revenue ${st.revenue:.2f} + fees "
+              f"${st.fee_revenue:.2f} - bill + network/maintenance ${st.site_cost:.2f} (demand ${demand:.2f}"
               f"{', ' + tiers if tiers else ''}) = margin ${st.margin:.2f}")
 
 
 def print_comparison(results: dict[str, CommuteResult]) -> None:
     print("\n=== Comparison (same drivers, same posted prices) ===")
-    print(f"  {'strategy':10} {'paid':>9} {'kWh':>7} {'$/kWh':>7} {'on-peak':>8} {'public kWh':>10} "
+    print(f"  {'strategy':10} {'energy $':>9} {'kWh':>7} {'$/kWh':>7} {'on-peak':>8} {'public kWh':>10} "
           f"{'waiting h':>9} {'missed goal':>11}")
     for name, r in results.items():
-        kwh = sum(e.energy_kwh for e in r.ev_results)
+        kwh = r.energy_kwh
         on = sum(e.on_peak_kwh for e in r.ev_results)
-        print(f"  {name:10} {r.total_cost:9.2f} {kwh:7.1f} {r.total_cost / kwh if kwh else 0:7.3f} "
+        print(f"  {name:10} {r.energy_cost:9.2f} {kwh:7.1f} {r.price_per_kwh:7.3f} "
               f"{on / kwh if kwh else 0:8.0%} {sum(e.public_kwh for e in r.ev_results):10.1f} "
               f"{sum(e.work_waiting_hours + e.public_waiting_hours for e in r.ev_results):9.1f} "
               f"{sum(e.missed_goal for e in r.ev_results):>6}/{len(r.ev_results)}")
     print("  Strategies charge different amounts (greedy and central buy only what the goal needs),"
-          " so compare $/kWh, waiting and missed goals, not totals.")
+          " so compare $/kWh, waiting and missed goals, not totals.\n  $/kWh is energy only; fixed fees"
+          " (home L2 charger, public station share) are the same whatever the strategy and shown per run.")
     print(f"  {'strategy':10} {'site bills':>10} {'work peak kW':>12} {'public trips h':>14} {'time cost':>9}"
           "   (site bills: work hub + public stations; time cost: public trips x value of time)")
     for name, r in results.items():

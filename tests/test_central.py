@@ -102,8 +102,8 @@ class TestCentralCoordination(unittest.TestCase):
         drivers = [("L2", SIMPLE_DRIVER), ("L1", SIMPLE_DRIVER), ("none", SIMPLE_DRIVER)]
         _, central, _, _ = run(c, drivers, soc=0.3)
         _, greedy, _, _ = run(c, drivers, soc=0.3, central=False)
-        kwh = lambda r: sum(e.energy_kwh for e in r.ev_results)
-        self.assertLessEqual(central.total_cost / kwh(central), greedy.total_cost / kwh(greedy) + 1e-6)
+        # energy $/kWh: the home L2 charger's daily fee is the same for both
+        self.assertLessEqual(central.price_per_kwh, greedy.price_per_kwh + 1e-6)
         self.assertFalse(any(e.missed_goal for e in central.ev_results))
 
 
@@ -123,13 +123,33 @@ class TestCentralPublic(unittest.TestCase):
             self.assertLess(v.leave.hour, 22)
 
     def test_station_capacity(self):
+        # one charger, two cars that both stop on the way home from work: they take turns
         one = PublicStationConfig(name="one-l2", num_chargers=1)
         c = cfg(days=1, work=self.NO_WORK, public=(one,))
-        _, r, _, _ = run(c, [("none", SIMPLE_DRIVER), ("none", SIMPLE_DRIVER)], soc=0.3)
-        self.assertEqual(sum(e.public_waiting_hours for e in r.ev_results), 0)
+        sim, r, _, _ = run(c, [("none", SIMPLE_DRIVER), ("none", SIMPLE_DRIVER)], soc=0.3)
+        for e in r.ev_results:
+            self.assertGreater(e.public_kwh, 0)
+            self.assertEqual(e.way_home_visits, e.public_visits)
+            self.assertFalse(e.missed_goal)
+        st = sim.public["one-l2"].station
+        self.assertLessEqual(max(x.load_kw_at("public") for x in r.timeline), st.chargers[0].rate_kw + 1e-6)
+
+    def test_station_capacity_with_trips_from_home(self):
+        one = PublicStationConfig(name="one-l2", num_chargers=1)
+        c = cfg(days=1, work=self.NO_WORK, public=(one,))
+        _, r, _, _ = run(c, [("none", SIMPLE_DRIVER), ("none", SIMPLE_DRIVER)], soc=0.3, home_visits=True)
         for e in r.ev_results:
             self.assertGreater(e.public_kwh, 0)
             self.assertFalse(e.missed_goal)
+
+    def test_stops_on_the_way_home_only_by_default(self):
+        c = cfg(days=2, work=self.NO_WORK, public=(L2_LOT, DC_FAST))
+        sim, r, ctl, _ = run(c, [("none", SIMPLE_DRIVER)], soc=0.3)
+        e = r.ev_results[0]
+        self.assertFalse(ctl.home_visits)
+        self.assertGreaterEqual(e.public_visits, 1)
+        self.assertEqual(e.way_home_visits, e.public_visits)
+        self.assertFalse(e.missed_goal)
 
 
 @unittest.skipUnless(HAVE_SCIPY, "scipy not installed")
@@ -176,6 +196,17 @@ class TestCentralOptions(unittest.TestCase):
         self.assertAlmostEqual(e.time_cost, e.public_hours * 19.4)
         _, greedy, _, _ = run(c, [("none", SIMPLE_DRIVER)], soc=0.3, central=False)
         self.assertEqual(set(greedy.ev_results[0].public_kwh_by_kind), {"DCFC"})
+
+    def test_each_driver_has_their_own_value_of_time(self):
+        busy = DriverProfile(work_start=time(9), work_end=time(17), commute_miles=15.0,
+                             commute_minutes=30, value_of_time_per_hour=19.4)
+        c = cfg(days=1, work=self.NO_WORK, public=(L2_LOT, DC_FAST))     # fleet value: 0
+        _, r, _, _ = run(c, [("none", SIMPLE_DRIVER), ("none", busy)], soc=0.3)
+        free, timed = r.ev_results
+        self.assertEqual(set(free.public_kwh_by_kind), {"L2"})
+        self.assertEqual(set(timed.public_kwh_by_kind), {"DCFC"})
+        self.assertEqual(free.time_cost, 0.0)
+        self.assertAlmostEqual(timed.time_cost, timed.public_hours * 19.4)
 
     def test_system_objective_flattens_the_work_peak(self):
         # work is the cheapest place for everyone; the system objective also pays the hub's demand charge

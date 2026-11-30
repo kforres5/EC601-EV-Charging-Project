@@ -315,6 +315,11 @@ charger, 30% without a home charger; training seed 3). On it greedy pays $0.206 
 
 ## Limits and next steps
 
+- **Fixed fees are not in the reward** (since Nov 30, when the home Level 2 charger's daily fee and
+  public stations' daily fee shares landed in drivers' totals). The home fee doesn't depend on the
+  agent, and the station share is settled a day later; greedy and central ignore both too. The
+  station share can make a lone public visit dearer than its posted price.
+
 - **Agents fill up, greedy buys the minimum.** Because of the energy value, agents end the week
   near 80% and greedy / central near 45%. Compare $/kWh, waiting and missed goals, not totals.
   Setting `--energy-margin` to 0 removes the top-up habit but also most of the learning signal.

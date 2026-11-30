@@ -12,7 +12,8 @@ Each call asks the controller for the current plan (it re-plans at most once per
 step, see CentralController.ensure_plan) and reads this car's line of it:
   - wants_charger():    plan has the car on a work charger now
   - charge_limit_kwh(): planned kWh this slot, at this site
-  - public_visit():     planned trip to a station leaving now, with its kWh target
+  - public_visit():     planned stop on the way home from work or a trip (or, with
+                        home_visits, a trip from home) starting now, with its kWh target
   - release_charger():  its planned work session is over, so free the charger
 If the controller has no plan (the solver failed), the car falls back to Greedy.
 """
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 from typing import Optional
 
+from ..driver import Location
 from .base import ChargeContext, Strategy
 from .greedy import Greedy
 
@@ -51,6 +53,9 @@ class CentralizedStrategy(Strategy):
         return kwh if kwh > 1e-6 else 0.0
 
     def public_visit(self, ev, view):
+        at_home = view.location is Location.HOME
+        if not (view.heading_home_now or (at_home and self.controller.home_visits)):
+            return None              # stops on the way home (and trips from home if allowed)
         if self.controller.ensure_plan() is None:
             self.fallback_calls += 1
             return self.fallback.public_visit(ev, view)

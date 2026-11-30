@@ -25,6 +25,7 @@ python run_greedy.py --sample-drivers --seed 3 --evs 12 --chargers 1 --no-home-s
                                         # crowded work hub + more renters: drivers use public stations
 python run_greedy.py --strategy all     # + the centralized controller
 python run_greedy.py --strategy all --value-of-time 19.4   # drivers' time on public trips costs $19.40/h
+python run_greedy.py --no-errands       # drivers skip the real NHTS evening / weekend trips (on by default)
 python run_greedy.py --strategy central --central-objective system   # minimize bills incl. demand charges
 python train_marl.py                    # train independent MARL agents (bandit), test vs the baselines
 python train_marl.py --learner ppo      # PPO agents (first: pip install -r requirements-ppo.txt)

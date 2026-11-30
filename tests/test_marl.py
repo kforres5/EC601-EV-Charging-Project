@@ -147,7 +147,7 @@ class TestReward(unittest.TestCase):
         sc = scenario(("none",), days=1, public=default_public_stations(),
                       work=WorkHubConfig(num_chargers=0), value_of_time=20.0)
         env = ChargingEnv(sc)
-        self.assertEqual(env.reward_cfg.value_of_time, 20.0)
+        self.assertIsNone(env.reward_cfg.value_of_time)          # each driver's own (here: the fleet's)
         _, infos = env.reset(start=MON, soc=0.25)
         for _ in range(4 * 19):                       # wait until 19:00
             _, _, _, _, infos = env.step({"ev-1": WAIT})

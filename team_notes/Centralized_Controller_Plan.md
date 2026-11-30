@@ -117,6 +117,8 @@ Each call first runs `controller.ensure_plan(now)`, which solves at most once pe
 - [x] Tests (below)
 - [x] Compare on the standard scenarios: July week (10 drivers), January week, crowded (30% without home charging, 1 work charger)
 - [x] Docs: TODO, diagram, CLAUDE.md, Modeling_Assumptions (baselines)
+- [x] Stops on the way home from work or an errand / weekend trip (Nov 30); trips from home now
+      optional (`home_visits=True`, `--central-home-visits`), off by default
 
 ## Tests
 Small cases where the right answer is known by hand:
@@ -162,8 +164,17 @@ same results:
   plan runs out, or when any car's charge drifts more than 0.05 kWh from the plan.
 - A car frees its work charger the moment its planned session ends (`release_charger()`), so the
   next scheduled car never finds it occupied; such releases are counted as `releases`.
-- A planned public visit leaves home one slot before it can plug in; home charging is blocked
-  from the leave slot until the car is back, and both detour legs are counted at the leave slot.
+- **Stops on the way home (default, Nov 30).** For each slot where a car's routine heads home from
+  work or a trip before the next step, and each station, the controller asks the simulation how
+  the stop would go (`FleetView.way_home_stop`: plug-in time, latest departure, driving back) and
+  adds a yes/no `stop` variable. From the plug-in slot the car is at the station (`at`, no gaps)
+  and charges (`occ`, no gaps once it starts), so with a full station a car can wait its turn.
+  One stop per trip home, one station at a time, station chargers shared; the extra driving
+  (0.2 mi) is counted at the event slot; home charging is blocked from leaving until the car is
+  home. The plan's kWh becomes the visit target the simulation books in that slot.
+- With `home_visits=True`, a planned trip from home leaves one slot before it can plug in; home
+  charging is blocked from the leave slot until the car is back, and both detour legs are counted
+  at the leave slot.
 - If the solver ever fails, cars fall back to greedy (counted in the summary).
 
 **First results** (`run_greedy.py --strategy ...`; compare $/kWh, waiting and missed goals, since

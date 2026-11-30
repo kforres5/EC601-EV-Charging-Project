@@ -27,7 +27,7 @@ STATUS = {       # header fill, border, body fill
     "todo": ("#f8cecc", "#b85450", "#fffafa"),
 }
 TODO_COLOR = "#a33a39"
-AS_OF = "Nov 17, 2026"
+AS_OF = "Nov 30, 2026"
 
 cells = []       # xml strings (containers first, then classes, then edges)
 boxes = {}       # id -> (x, y, w, h, package)
@@ -201,20 +201,24 @@ y_cc = cls("CommuteConfig", "CommuteConfig", [
     "public: tuple[PublicStationConfig]",
     "vehicle: VehicleSpec (Honda Prologue)",
     "soc_buffer = 0.20  (charge goal, A8)",
-    "value_of_time = 0 $/h  (A7; USDOT: 19.40)",
-    "peak: PeakWindow",
+    "value_of_time = 0 $/h  (A7, fleet default)",
+    "peak: PeakWindow,  peak_overrides (large C&I)",
+    "holidays, holiday_prices = posted (else last day)",
     "include_delivery, prorate_fixed_charges",
     "public_visit_hours = (6, 22)",
 ], [], C[0], y, "config", stereotype="config: home + work + public")
 y_pub = cls("PublicStationConfig", "PublicStationConfig", [
     "name, kind: L2 | DCFC",
-    "num_chargers, charger_kw (7.2 / 150)",
-    "detour_minutes, detour_miles (placeholders)",
+    "charger_kw (7.2 / 150)",
+    "num_chargers 4 (median Boston site, AFDC)",
+    "detour: L2 0.34 mi / 2 min, DC 1.06 mi / 6 min",
+    "way_home_extra: 0.2 mi / 1 min (stop from work)",
     "max_dwell_minutes (L2 240 / DC 45)",
     "driver_price_per_kwh (None = dataset)",
     "customer_class, site_rate (27 / EV-L)",
-], [], C[0], y_cc + GAP, "config", status="partial",
-    todo=["real station locations and detours"])
+    "p_max_kw (grid cap), fixed_cost_per_charger_year",
+], [], C[0], y_cc + GAP, "config", status="done",
+    note="derived/boston_public_chargers.csv (AFDC)")
 y_sc = cls("ScenarioConfig", "ScenarioConfig", [
     "start, end, step_minutes",
     "num_chargers M, charger_kw, charger_type",
@@ -229,19 +233,23 @@ y_work = cls("WorkHubConfig", "WorkHubConfig", [
     "driver_price_per_kwh = $0.25 flat",
     "daily_limit_hours = 4",
     "move_window_minutes = 60",
+    "p_max_kw (grid cap), $850/yr per AC charger",
 ], [], C[1], y, "config")
 y_home = cls("HomeChargingConfig", "HomeChargingConfig", [
     "customer_class = residential, site_rate = 7",
     "charger_kw: L2 7.2 kW, L1 1.4 kW",
     "L2 84% / L1 16% of home chargers",
-    "no_home_share = 0.10 (NREL 2030 study)",
+    "no_home_share by region (national 0.10, NREL)",
+    "price_mode: variable | fixed_tou (6-month blocks)",
+    "L2 network + maintenance $850/yr (daily fee)",
 ], ["shares -> {L2, L1, none}", "assign_home_chargers(n, shares)"], C[1], y_work + GAP, "config",
-    status="partial", todo=["CT / Boston home-access share (NREL county data)",
-                            "home price mode fixed_tou (6-month Rate 7)"])
+    status="done")
 y_peak = cls("PeakWindow", "PeakWindow", [
-    "weekdays 12:00-20:00 on-peak",
-], ["is_on_peak(t) -> bool"], C[1], y_home + GAP, "config", status="partial",
-    todo=["holidays off-peak?", "peak window for large C&I / Last Resort"])
+    "weekdays 12:00-20:00 on-peak, holidays: tuple",
+    "daylight_shift_hours (LARGE_CI_PEAK: +1 h in DST)",
+    "holidays keep the window; posted price",
+], ["is_on_peak(t) -> bool", "standard_holidays(years)", "is_us_daylight_time(t)"], C[1], y_home + GAP,
+    "config", status="done")
 package("config", "1. Configuration  (config.py)",
         ["CommuteConfig", "PublicStationConfig", "ScenarioConfig", "WorkHubConfig", "HomeChargingConfig", "PeakWindow"])
 
@@ -254,6 +262,7 @@ y_ps = cls("PriceSchedule", "PriceSchedule", [], [
 y_es = cls("EversourcePriceSchedule", "EversourcePriceSchedule", [
     "daily on/off-peak supply price per class",
     "Oct 2024 - Oct 2026, gaps filled in-month",
+    "holiday with no row: last weekday's price",
 ], [], C[2] + 40, y_ps + GAP, "data", note="Eversource_Peak_Pricing_History.csv")
 y_dp = cls("DeliveredPriceSchedule", "DeliveredPriceSchedule", [
     "supply + on/off-peak delivery $/kWh",
@@ -261,6 +270,10 @@ y_dp = cls("DeliveredPriceSchedule", "DeliveredPriceSchedule", [
 y_flat = cls("FlatTOUPriceSchedule", "FlatTOUPriceSchedule", [
     "two fixed prices (tests / no data)",
 ], [], C[2] + 40, y_dp + GAP, "data")
+y_fixed = cls("FixedBlockPriceSchedule", "FixedBlockPriceSchedule", [
+    "home price mode fixed_tou: on/off-peak prices",
+    "   held for Jan-Jun / Jul-Dec (block average)",
+], [], C[2] + 40, y_flat + GAP, "data")
 
 y_dr = cls("DeliveryRate", "DeliveryRate / EVLRate", [
     "Rate 7, 27, 30, 35: customer, demand, delivery",
@@ -284,14 +297,20 @@ y_nhts = cls("NHTS", "nhts.py", [
 ], ["sample_driver_profiles(n, seed, region)", "  -> list[DriverProfile]", "median_profile()"],
     C[4] + 40, y_veh + GAP, "data",
     stereotype="module", note="derived/nhts_commuters.csv")
+y_err = cls("Errands", "errands.py", [
+    "NHTS 2022 days: weekday evening, Sat, Sun",
+    "ErrandModel(pool, seed): one draw per date",
+], ["tours_on(day, works)", "errand_models(n, seed, region)"],
+    C[4] + 40, y_nhts + GAP, "data",
+    stereotype="module", note="derived/nhts_errand_days.csv")
 note("palo", "<b>Palo Alto public L2 sessions</b><br>arrival_departure_kWh.csv<br>"
-     "median stay 2.3 h, 84% under 4 h<br>&rarr; public L2 max stay = 4 h", C[4] + 40, y_nhts + GAP, W, 74)
-package("data", "2. Data and pricing  (pricing.py, tariffs.py, vehicle.py, nhts.py, dataset/)",
+     "median stay 2.3 h, 84% under 4 h<br>&rarr; public L2 max stay = 4 h", C[4] + 40, y_err + GAP, W, 74)
+package("data", "2. Data and pricing  (pricing.py, tariffs.py, vehicle.py, nhts.py, errands.py, dataset/)",
         ["PriceSchedule", "EversourcePriceSchedule", "DeliveredPriceSchedule", "FlatTOUPriceSchedule",
-         "DeliveryRate", "SiteMeter", "MonthlyBill", "VehicleSpec", "NHTS", "palo"])
+         "FixedBlockPriceSchedule", "DeliveryRate", "SiteMeter", "MonthlyBill", "VehicleSpec", "NHTS", "Errands", "palo"])
 
 # ---------------------------------------------------------------- 3. simulation core
-Y3 = max(y_sc, y_peak, y_flat, y_bill, boxes["palo"][1] + 74) + 140
+Y3 = max(y_sc, y_peak, y_fixed, y_bill, boxes["palo"][1] + 74) + 140
 y_csim = cls("CommuteSimulation", "CommuteSimulation", [
     "work: Site,  homes: {ev_id: Site},  public: {name: Site}",
     "evs: list[EV],  itinerary: {ev_id: Itinerary}",
@@ -308,6 +327,7 @@ y_view = cls("PlanningView", "PlanningView", [
 ], [
     "price_forecast(site, t)  (on-peak: 1 day ahead)",
     "work_hours_left(day),  visit_window(station)",
+    "heading_home_now, visit_trip(st), lookahead_from",
     "site_for(location, t),  power_kw(site)",
 ], C[1], y_csim + GAP, "core", w=420)
 y_clock = cls("SimClock", "SimClock", ["now, step (15 min)"], ["advance()"], C[0], Y3, "core")
@@ -333,9 +353,11 @@ y_ev = cls("EV", "EV", [
 y_drv = cls("DriverProfile", "DriverProfile", [
     "work_start 7:45, work_end 16:30 (NHTS median)",
     "commute 10.5 mi / 25 min, work_days Mon-Fri",
-], ["segments(day),  location_at(t)", "driving_miles(start, end)"], X4, y_ev + GAP, "driver",
-    status="partial", todo=["weekend / errand trips (NHTS)", "value of time per driver (now one for all)"])
-y_loc = cls("Location", "Location", ["HOME, WORK, DRIVING, PUBLIC"], [], X4, y_drv + GAP, "driver",
+    "value_of_time_per_hour (None = fleet value)",
+    "errands: ErrandModel | None (NHTS, on by default)",
+], ["pieces(day) / segments(day),  location_at(t)", "driving_miles(start, end)", "time_cost(hours) -> $"],
+    X4, y_ev + GAP, "driver", status="done")
+y_loc = cls("Location", "Location", ["HOME, WORK, DRIVING, PUBLIC, ERRAND"], [], X4, y_drv + GAP, "driver",
             stereotype="enum")
 X4b = X4 + W + 40
 y_it = cls("Itinerary", "Itinerary", [
@@ -344,13 +366,16 @@ y_it = cls("Itinerary", "Itinerary", [
     "location_at(t),  fraction_at(loc, a, b)",
     "driving_miles(a, b)  (commute + detours)",
     "next_home_departure(t),  active_visit(t)",
-], X4b, Y3, "driver", status="partial", todo=["stop at a station on the way home from work"])
+    "visit_hours(a, b),  visit_time_cost(a, b)",
+], X4b, Y3, "driver", status="done")
 y_vis = cls("Visit", "Visit", [
     "station: Site, leave, target_kwh",
     "latest_depart, planned_depart, depart",
     "charged_kwh, waited_hours",
-], [], X4b, y_it + GAP, "driver",
-    note="home -> detour -> station -> detour -> home")
+    "origin HOME | WORK | ERRAND (stop on way home)",
+    "out / back time + miles, routine_time",
+], ["duration_hours (extra over the routine)"], X4b, y_it + GAP, "driver",
+    note="home or work -> station -> home")
 package("driver", "4. Drivers and vehicles  (ev.py, driver.py, itinerary.py)",
         ["EV", "DriverProfile", "Location", "Itinerary", "Visit"])
 
@@ -363,8 +388,9 @@ y_site = cls("Site", "Site", [
     "flat_price (work $0.25, public $0.39 / $0.485)",
     "owner (home), move_window, daily_limit (work)",
     "public_kind, detour, detour_miles, max_dwell",
-], ["driver_price(t),  is_on_peak(t)"], C[1], Y5, "sites", w=420, status="partial",
-    todo=["grid cap P_max: share power when over it", "network + maintenance costs (~$1,700/yr per 2 L2)"])
+    "p_max_kw: grid cap (power shared when over it)",
+    "fixed_cost_per_day: network + maintenance",
+], ["driver_price(t),  is_on_peak(t)", "allocate_power(requests_kw) (proportional)"], C[1], Y5, "sites", w=420)
 y_cs = cls("ChargingStation", "ChargingStation", ["chargers: list[Charger]  (first come, first served)"],
            ["plug_in(ev),  unplug(ev),  num_available"], C[0], Y5, "sites")
 y_ch = cls("Charger", "Charger", ["charger_id, rate_kw, kind (AC | DC)", "occupied_by: EV | None"], [],
@@ -400,12 +426,14 @@ y_gr = cls("Greedy", "Greedy", [
     "keeps SOC >= 20% buffer, never above target",
     "replans when blocked or off plan (Rate et al.)",
     "public: cheapest station covering next 24 h",
+    "   (from home or on the way home: work / trip)",
 ], ["plan(ev, view) -> Plan", "_allocate(slots, start, floor, cap)"], X6 + 190, Y6b, "strat", w=360,
     stereotype="baseline: greedy (simplest)")
 Y6c = max(y_al, y_gr) + 60
 y_cent = cls("Centralized", "CentralizedStrategy + CentralController", [
     "sees all cars (FleetView); prices 1 day ahead",
     "one MILP for the fleet: home, work, public",
+    "public: stops on the way home (work / trip)",
     "minimizes what drivers pay (+ value of time)",
     "   or objective=system: bills + demand charges",
     "96 h horizon, re-plans daily",
@@ -428,17 +456,19 @@ Y7 = max(y_build, y_ch, y_cent, y_marl) + 130
 y_cr = cls("CommuteResult", "CommuteResult", [
     "ev_results, stations, work_bills, timeline",
     "peak_home_kw (+ when), peak_work_kw",
-], ["total_cost, work_revenue, work_margin"], C[0], Y7, "results", status="partial",
-    todo=["grid metrics: time at P_max / transformer cap"])
+    "work_capped_hours, work_curtailed_kwh",
+], ["total_cost = energy_cost + fixed fees", "price_per_kwh (energy only)", "work_revenue, work_margin"],
+    C[0], Y7, "results", status="partial", todo=["transformer cap metrics (needs section 10)"])
 y_cer = cls("CommuteEVResult", "CommuteEVResult", [
     "home / work / public kWh and $",
     "on- vs off-peak kWh, $/kWh",
     "trips_below_buffer, hours_below_buffer, shortfall",
     "work + public waiting hours, visits, moves",
-], ["missed_goal -> bool"], C[1], Y7, "results")
-y_sr = cls("StationResult", "StationResult", ["name, kind, price, revenue, energy, peak_kw", "bills"],
-           ["margin = revenue - utility bill"], C[2], Y7, "results", status="partial",
-           todo=["utilization", "network + maintenance costs"])
+    "home_fixed_cost, public_fixed_cost (daily fees)",
+], ["energy_cost, fixed_cost, cost", "missed_goal, time_cost"], C[1], Y7, "results")
+y_sr = cls("StationResult", "StationResult", ["name, kind, price, revenue, energy, peak_kw", "bills",
+           "fixed_cost, fee_revenue (drivers' share)", "plugged_hours, capped_hours, curtailed_kwh"],
+           ["utilization, energy_utilization", "margin = revenue + fees - bill - fixed"], C[2], Y7, "results")
 y_tl = cls("TimelineRecorder", "TimelineRecorder", [
     "StepRecord: time, prices {home, work, public}",
     "EVSnapshot: state, location, SOC, kW, cost",
@@ -453,7 +483,7 @@ y_srz = cls("SimulationResult", "SimulationResult / EVResult", ["single-hub resu
 note("runners", "<b>Runners</b><br>run_greedy.py --strategy always,greedy,central,marl<br>"
      "&nbsp;&nbsp;(home + work + public; --plot, --animate)<br>"
      "train_marl.py: train agents, test vs baselines<br>"
-     "scripts/sweep_central_vs_greedy.py: parameter sweep<br>"
+     "scripts/sweep_central_vs_greedy.py, sweep_marl.py<br>"
      "run_commute.py, run_fleet_demo.py, run_single_ev.py: single hub", C[4], y_viz + GAP, W, 116)
 package("results", "7. Results and visualization  (commute.py, metrics.py, recorder.py, viz/)",
         ["CommuteResult", "CommuteEVResult", "StationResult", "TimelineRecorder", "viz", "SimulationResult",
@@ -472,10 +502,10 @@ y_exp = cls("Experiments", "Experiments", [
     todo=["PPO: close the gap to the bandit", "stress: Jul 2025, Mar 2026, Jan 2026 (81.8c spike)",
           "several seeds, every baseline, results tables"])
 y_grid = cls("GridLimits", "Grid limits", [
-    "site cap P_max: share power among plugged-in cars",
-    "transformer cap for homes (curbs the midnight",
-    "   shadow peak greedy creates)",
-], [], X8, y_exp + GAP, "todo", status="todo", stereotype="TODO section 10")
+    "site cap P_max (p_max_kw): power shared",
+    "   proportionally among plugged-in cars",
+], [], X8, y_exp + GAP, "todo", status="partial", stereotype="TODO section 10",
+    todo=["transformer cap for homes (curbs greedy's", "   midnight shadow peak)"])
 y_price = cls("StationPricing", "Public station pricing", [
     "daily base price from tomorrow's energy price",
     "cost floor: energy + delivery + demand + fixed",
@@ -495,7 +525,7 @@ y_rew = cls("Reward", "Driver reward", [
     "-(money + value of time x time on public trips)",
     "- penalties: below the buffer, battery ran flat",
     "+ energy value, goal credit (so it can learn)",
-    "value of time: cfg.value_of_time (all strategies)",
+    "value of time: each driver's own (else the fleet's)",
 ], ["reward_parts(outcome, RewardConfig)"], X8, y_env + GAP, "todo", status="done",
     stereotype="TODO section 8", note="marl/reward.py")
 package("todo", "8-11. RL environment, and what is still to build",

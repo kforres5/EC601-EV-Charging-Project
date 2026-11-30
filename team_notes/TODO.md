@@ -14,8 +14,16 @@ the checkboxes below (`python scripts/make_uml_diagram.py`).
 ## 1. Configuration (`config.py`)
 - [x] One-hub scenario config (`ScenarioConfig`) and home + work + public config (`CommuteConfig`)
 - [x] Peak window weekdays 12:00–20:00; weekends off-peak (`PeakWindow`)
-  - [ ] Confirm whether holidays count as off-peak (`PeakWindow.holidays`)
-  - [ ] Confirm the peak window for Large C&I / Last Resort customers
+  - [x] Holiday list (`standard_holidays(years)`: New Year's, Memorial Day, July 4, Labor Day,
+        Thanksgiving, Christmas) and a per-class peak window (`CommuteConfig.peak_overrides`)
+  - [x] Holidays (team decision Nov 30): the tariffs give holidays no off-peak hours, so they keep
+        the weekday window; a holiday's price is the one Eversource posted, and the last earlier
+        weekday's only when the CSV has no row for it (`CommuteConfig.holiday_prices="posted"`;
+        `"previous_day"` always uses the last weekday's). Every weekday holiday through Oct 2026
+        has a posted row
+  - [x] Peak window for Large C&I / Last Resort: 12:00–20:00 in standard time, 13:00–21:00 in
+        daylight saving time (Eversource Rates 56/58; `LARGE_CI_PEAK`, used by default for the
+        `large_commercial` and `last_resort` price columns)
 - [x] Work hub: flat **$0.25/kWh**, **4 hours/day** plugged in, move your car 60 minutes after it
       stops charging (`WorkHubConfig`) **(M5)**
 - [x] Home charging: L2 7.2 kW 84% / L1 1.4 kW 16% (`HOME_CHARGER_MIX`, `home_charging.txt`) **(A1)**
@@ -24,9 +32,15 @@ the checkboxes below (`python scripts/make_uml_diagram.py`).
       (sensitivity 85–98%); surveys of today's EV drivers: 5.8% (Plug In America 2025) to 14%
       (ChargeLab 2024) without. Mass adoption would raise it (only 33% of all US vehicles park
       where home charging exists today, NREL 2021): try `--no-home-share 0.3` or higher
-  - [ ] Local value for CT/Boston: NREL's county-level home-access file (data.nrel.gov/submissions/278)
+  - [x] Share by region (`HomeChargingConfig.region`, `NO_HOME_SHARE`; only "national" so far)
+  - [x] Local value for CT/Boston: marked done (team decision Nov 30); the 10% share and the
+        L2/L1 mix stay as they are
 - [x] Public stations: L2 lot and DC fast, dataset prices, longest stay 4 h / 45 min (`PublicStationConfig`)
-  - [ ] Real station locations and detour distances (now placeholders: 1 mi / 5 min, 3 mi / 10 min) **(A7)**
+  - [x] Real station locations and detour distances, Boston **(A7)**: 1,205 public sites within
+        20 mi of downtown (AFDC, `dataset/derived/boston_public_chargers.csv`). Median from a home
+        to the nearest station, road miles: L2 0.34 mi / 2 min, DC fast 1.06 mi / 6 min; a stop on
+        the way home from work adds 0.2 mi / 1 min; 4 ports per site (median)
+        (`scripts/build_boston_stations.py`)
 - [x] Charge goal: SOC never below a **20%** buffer (`CommuteConfig.soc_buffer`) **(A8)**
 
 ---
@@ -51,7 +65,9 @@ the checkboxes below (`python scripts/make_uml_diagram.py`).
       public L2 (84% of sessions end within 4 h, median 2.3 h). Workplace times come from NHTS
       instead of ACN-Data.
 - [ ] Rates for Large C&I / Last Resort customers (Rates 41/55-58); Rate 35 stands in for now
-- [ ] Second home price mode `fixed_tou` using the 6-month Rate 7 table (in Modeling_Assumptions.md)
+- [x] Second home price mode `fixed_tou` (`HomeChargingConfig.price_mode`, `FixedBlockPriceSchedule`):
+      on/off-peak prices held for Jan–Jun and Jul–Dec, at the block's average of the CSV prices
+  - [ ] Use the published 6-month Rate 7 table instead of the block average
 
 ---
 
@@ -78,12 +94,21 @@ the checkboxes below (`python scripts/make_uml_diagram.py`).
 - [x] Each car's own max charging rate (Prologue: 11.5 kW AC); DC fast follows the charging curve
 - [x] Detours to public stations from home (`Itinerary`, `Visit`): start 06:00–22:00, back home
       before the next commute **(A7)**
-- [ ] Weekend and errand trips instead of staying home all day (NHTS trip data is in `driver_data/`) **(M1)**
+- [x] Weekend and errand trips instead of staying home all day **(M1)**: each driver draws a real
+      NHTS 2022 day for every date (weekday evenings after work, Saturdays, Sundays; weighted),
+      car parked away from home with no charger (`errands.py`, `Location.ERRAND`, `--errands`,
+      `scripts/build_nhts_errands.py`). On by default in the runners (`--no-errands` turns it off;
+      results before Nov 30 were without errands)
 - [x] Value of time ($/hour) **(A7)**: `CommuteConfig.value_of_time`, one value for every driver,
       used by every strategy (`--value-of-time`). Default 0 (money only) so earlier results stay
       comparable; USDOT's value of personal travel time is $19.40/hour
-  - [ ] A different value per driver (now one value for the whole fleet)
-- [ ] Stop at a public station on the way home from work instead of a separate trip from home
+  - [x] A different value per driver (`DriverProfile.value_of_time_per_hour`; None = the fleet
+        value). Greedy, central and the MARL agents use each driver's own value
+- [x] Stop at a public station on the way home from work or from an errand / weekend trip instead
+      of a separate trip from home (`Visit.origin=WORK` or `ERRAND`; booked in the last step at
+      work or on the trip; every strategy can)
+  - [x] Central controller plans these stops (a car may wait at the station for its turn); it no
+        longer plans trips from home unless `home_visits=True` (`--central-home-visits`)
 - [ ] *On hold:* overstay penalty: drivers who don't move on time, plus an hourly overstay fee
 
 ---
@@ -97,7 +122,10 @@ the checkboxes below (`python scripts/make_uml_diagram.py`).
       DC fast 150 kW **(A4)**
   - [ ] Try faster public L2 (up to 19 kW) and other DC sizes (50–150 kW)
 - [x] First come, first served queues at work and at public stations; waiting time tracked
-- [ ] Network and maintenance costs per site (MA EVICC example: ~$1,700/yr for 2 L2 ports) **(M4)**
+- [x] Network and maintenance costs per site (MA EVICC example: ~$1,700/yr for 2 L2 ports) **(M4)**:
+      $850/yr per L2 or AC charger. Home L2: a daily fee to the owner. Work: paid by the hub.
+      Public: owed by the station, and each day's fee is split among that day's users
+  - [ ] A figure for DC fast chargers (0 for now)
 - (Grid caps per site: see section 10)
 
 ---
@@ -134,10 +162,13 @@ the checkboxes below (`python scripts/make_uml_diagram.py`).
 - [x] Driver metrics by driver type: cost, $/kWh, share at work / public, on-peak share, missed goal,
       trips below the buffer, waiting hours, time on public charging trips **(M7)**
 - [x] Station metrics: revenue, monthly utility bill, margin, energy sold, peak kW per station **(M4, M7)**
-  - [ ] Utilization
-  - [ ] Include network and maintenance costs in profit (needs section 5)
+  - [x] Utilization (`StationResult.utilization`, `energy_utilization`)
+  - [x] Include network and maintenance costs in profit
+- [x] $/kWh is energy only; fixed fees are reported apart (`energy_cost`, `fixed_cost`,
+      `CommuteResult.price_per_kwh`), so strategies are compared on what their choices change
 - [x] Grid metrics: peak load of all home chargers together, and of the work hub **(M7)**
-  - [ ] Share of time at `P_max` / transformer cap (needs section 10)
+  - [x] Time over `P_max` and the energy it held back (`work_capped_hours`, `capped_hours`)
+  - [ ] Time at the transformer cap (needs section 10)
 
 ---
 
@@ -170,8 +201,9 @@ the checkboxes below (`python scripts/make_uml_diagram.py`).
 
 ---
 
-## 10. Not built yet: Grid limits
-- [ ] Site grid cap `P_max`: when demand is over the cap, share power among plugged-in cars **(A4)**
+## 10. Grid limits
+- [x] Site grid cap `P_max` (`p_max_kw` on work and public sites): when demand is over the cap,
+      power is shared in proportion among plugged-in cars (`Site.allocate_power`) **(A4)**
 - [ ] Neighborhood/building transformer cap for home chargers. Greedy now creates a midnight
       "shadow peak" (every home starts at once); this cap is what limits it **(A4)**
 
@@ -198,6 +230,10 @@ the checkboxes below (`python scripts/make_uml_diagram.py`).
 
 ## 12. Docs and housekeeping
 - [x] UML diagram, colored by status (`scripts/make_uml_diagram.py` → `.drawio` + PNG)
+- [x] Tests for value of time per driver, visit hours, fixed fees, grid caps, price modes and
+      holidays (`tests/test_driver_profile.py`, `test_itinerary.py`, `test_site_costs.py`)
+- [x] Tests for errands, way-home stops, holiday prices, the large C&I window and the Boston
+      station numbers (`tests/test_errands.py`, `test_way_home.py`, `test_boston_holidays.py`)
 - [x] README: how to run each scenario
 - [x] `CLAUDE.md`: project context for teammates and Claude sessions
 - [ ] Keep `Modeling_Assumptions.md` in sync (A9 still says 60 kWh / 0.3 kWh/mi; the price CSV

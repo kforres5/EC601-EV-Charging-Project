@@ -57,8 +57,9 @@ class Strategy(ABC):
         return math.inf if self.decide(ev, ctx.now, ctx.price, ctx.is_on_peak) else 0.0
 
     def public_visit(self, ev, view) -> Optional[tuple[str, float]]:
-        """At home: drive to a public station now? Return (station name, battery-side
-        kWh to add) or None. `view` is a PlanningView (commute.py)."""
+        """At home, or about to head home from work or a trip (view.heading_home_now:
+        a stop on the way home): go to a public station now? Return (station name, battery-side kWh
+        to add) or None. `view` is a PlanningView (commute.py)."""
         return None
 
     def release_charger(self, ev, ctx: ChargeContext) -> bool:
@@ -72,7 +73,8 @@ class AlwaysCharge(Strategy):
     """Uncontrolled charging: plug in whenever possible and charge at full power
     until required_soc. Public charging: if home charging before the next trip
     can't cover the next 24 hours of driving plus the buffer, go to the fastest
-    station that fits (DC fast first) and fill up to required_soc."""
+    station that fits (DC fast first) and fill up to required_soc, from home or
+    on the way home from work or a trip, whichever comes first."""
     name = "always-charge"
 
     def decide(self, ev, now, price, is_on_peak) -> bool:
@@ -81,12 +83,11 @@ class AlwaysCharge(Strategy):
     def public_visit(self, ev, view):
         if not view.public_stations:
             return None
-        itin, now = view.itinerary, view.now
+        now = view.now
         have = ev.soc * ev.battery_kwh
-        if view.home is not None:   # home charging it will get before leaving
-            hours = (itin.next_home_departure(now) - now).total_seconds() / 3600
-            have += view.power_kw(view.home) * hours
-        need = view.drive_kwh(now, now + timedelta(hours=24)) + view.buffer_kwh
+        if view.home is not None:   # home charging it will get before leaving again
+            have += view.power_kw(view.home) * view.home_hours_ahead()
+        need = view.drive_kwh(now, view.lookahead_from + timedelta(hours=24)) + view.buffer_kwh
         if have >= need:
             return None
         fastest = sorted(view.public_stations, key=lambda st: -view.power_kw(st))

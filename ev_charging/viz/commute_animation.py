@@ -286,12 +286,13 @@ def animate_commute(result, path: Optional[str | Path] = None, *, show: bool = F
                 x0, y0 = p.x - CAR_W / 2, p.y - CAR_H / 2
                 body.set_x(x0)
                 body.set_y(y0)
-                body.set_alpha(0.55 if snap.state is EVState.DRIVING else 1.0)
+                errand = snap.location == "errand"      # away from home, parked, no charger
+                body.set_alpha(0.25 if errand else 0.55 if snap.state is EVState.DRIVING else 1.0)
                 body.set_linestyle((0, (2, 1.5)) if snap.state is EVState.WAITING else "-")
                 body.set_edgecolor(style.INK if snap.state is EVState.WAITING else style.SURFACE)
                 label.set_position((p.x, p.y))
                 bolt = " ⚡" if snap.state is EVState.CHARGING and k < last else ""
-                label.set_text(f"{ev}  {soc * 100:.0f}%{bolt}")
+                label.set_text(f"{ev}  {soc * 100:.0f}%{bolt}" + ("  (errand)" if errand else ""))
                 batt_bg.set_xy((x0, y0 - 1.4))
                 batt.set_xy((x0, y0 - 1.4))
                 batt.set_width(CAR_W * soc)

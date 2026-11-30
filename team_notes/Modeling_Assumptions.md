@@ -103,13 +103,31 @@ simplification.
 Each driver has a **value of time** ($/hour). Going to a public station costs detour time plus
 time spent charging. Without this, every driver goes to the cheapest station and prices race down
 to the cost floor.
-**Implemented Nov 17** as `CommuteConfig.value_of_time` ($/hour, one value for every driver;
-`--value-of-time`). Every strategy uses it for the time of a public trip (detours, waiting,
+**Implemented Nov 17** as `CommuteConfig.value_of_time` ($/hour, the fleet's value;
+`--value-of-time`); since Nov 30 a driver can have their own (`DriverProfile.value_of_time_per_hour`,
+None = the fleet's value). Every strategy uses it for the time of a public trip (detours, waiting,
 charging): greedy compares stations on price + time per kWh, the centralized controller adds the
 time to its objective, and it is in the MARL reward and observation. Default 0 (money only), so
 earlier results stay comparable. Suggested value: **$19.40/hour**, USDOT's value of personal
 travel time (Benefit-Cost Analysis Guidance 2025, Table A-2, 2023 dollars). Waiting for a work
 charger costs nothing: the driver is at work.
+
+**Detours (Nov 30, Boston):** from the 1,205 public charging sites within 20 miles of downtown
+Boston (AFDC, `dataset/derived/boston_public_chargers.csv`), sampling 3,000 homes from Boston
+neighborhoods (weighted by population) and jobs from the main job centers. Road miles = straight
+line x 1.3; speed 10.8 mph (NHTS New England car trips of 0.2-3 miles).
+| | From home to the nearest station (one way) | Stop on the way home from work (extra) | Ports per site (median) |
+|---|---|---|---|
+| Level 2 | 0.34 mi / 2 min | 0.2 mi / 1 min | 4 |
+| DC fast | 1.06 mi / 6 min | 0.2 mi / 1 min | 4 |
+The way-home extra is the cheapest station's detour over driving straight home (at least 0.2 mi
+for pulling into a lot). `scripts/build_boston_stations.py` re-runs it. Each modeled station is
+one typical site, not the whole city.
+**Stops on the way home** (Nov 30): in the last step at work, or on an errand / weekend trip, a
+strategy can book a station on the way home (`Visit.origin=WORK` or `ERRAND`): it drives part of
+the extra there, charges, then drives home plus the rest of the extra. Only the extra counts as
+public-trip time. The central controller plans these stops (a car may wait at the station while
+another charges) and, by default, no separate trips from home (`home_visits=True` adds them).
 
 ### A8. Charge goals span days
 A driver's goal is to have enough charge for **the next day's driving plus a safety buffer**
@@ -131,6 +149,15 @@ A daily schedule per driver: home → commute (distance *d*) → work (hours *h*
 weekends different. Energy used = miles × kWh/mile.
 Calibrate trip distances and times from NHTS, and work arrival/departure times from ACN-Data's
 JPL site (an employees-only workplace garage).
+**Errands and weekend trips (Nov 30, opt-in `--errands`):** each driver draws, for every date, a
+real NHTS 2022 person-day of a working driver (weighted by the person weight;
+`dataset/derived/nhts_errand_days.csv`, `scripts/build_nhts_errands.py`): on a work day, the car
+trips after getting home from work; on a Saturday or Sunday, that day's car trips. Each trip
+chain from home becomes: drive there (half the driving), parked away with no charger
+(`Location.ERRAND`), drive back. US averages: 9% of weekday evenings have car trips; 51% of
+Saturdays (13.6 mi on average) and 46% of Sundays (10.5 mi). The draw depends only on the
+driver's seed and the date, so runs repeat and drivers differ. On by default in the runners
+(`--no-errands` for the plain commute; results before Nov 30 were without errands).
 
 ### M2. Agents
 - **Drivers:** independent MARL agents. Each 15-minute step: where to charge (home / work /
@@ -155,6 +182,10 @@ of the goal (buffer + next 24 h of driving) earns $0.50. Sizes are placeholders.
 ### M4. Station objective
 Maximize profit = revenue − energy − delivery − demand charge (billed monthly) − fixed,
 with base price ≥ cost floor (A6).
+**Fixed costs implemented (Nov 17-18):** network + maintenance $850/yr per L2 or AC charger
+(`fixed_cost_per_charger_year`; DC fast 0 for now). A public station owes it every day and
+splits each day's amount among that day's users (`StationResult.fee_revenue`); the work hub pays
+its own; a home L2 owner pays a daily fee. `StationResult.margin` = energy sales + fees − bill − fixed.
 
 ### M5. Work charging
 Available only during work hours, at most X hours/day, with a limited number of work chargers
@@ -212,10 +243,17 @@ cheaper than off-peak on most days, so a large hub has almost no reason to avoid
 1. **Peak window:** weekdays 12:00–20:00 (confirmed by Eversource and EnergizeCT for Rate 7, and
    for Rate 27 small business). Set `PeakWindow(start_hour=12, end_hour=20)`.
    This is now the default in `config.py`.
-   Large C&I / Last Resort windows are **TBD** (confirm in the tariff).
+   Large C&I / Last Resort: on-peak weekdays 12:00-20:00 in standard time and 13:00-21:00 in
+   daylight saving time (Eversource CT Rates 56 and 58; `LARGE_CI_PEAK`, the default for the
+   `large_commercial` and `last_resort` columns). Last Resort Service is the supply Eversource
+   sells to large customers (demand of 500 kW or more) who don't buy from a competitive supplier.
 2. **Weekends:** off-peak all day, using that month's off-peak price. Already handled.
-3. **Holidays:** **TBD** whether they count as off-peak. The CSV has rows on 7/4, 12/25 and 1/1.
-   `PeakWindow.holidays` can list them once confirmed.
+3. **Holidays** (team decision Nov 30): the tariffs give holidays no off-peak hours, so they keep
+   the weekday window. A holiday uses the price Eversource posted for it; only if the CSV has no
+   row for that day does it take the last earlier weekday's on-peak price (the off-peak price stays
+   the month's): `CommuteConfig.holiday_prices="posted"`. Every weekday holiday in Oct 2024 - Oct
+   2026 has a posted row, so the fallback is for future data. `"previous_day"` always uses the
+   last weekday's price.
 4. **Missing weekdays** (9/30/2025, 6/1/2026, 6/29/2026): borrow the nearest same-month row.
    Already handled.
 5. **What agents can see:** tomorrow's on-peak price is public a day ahead, so stations setting a

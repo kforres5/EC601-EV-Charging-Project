@@ -80,8 +80,6 @@ class ChargingEnv:
                  observer: Optional[Observer] = None, record: bool = False) -> None:
         self.scenario = scenario
         self.reward_cfg = reward or RewardConfig()
-        if self.reward_cfg.value_of_time is None:        # drivers' value of time comes from the scenario
-            self.reward_cfg = replace(self.reward_cfg, value_of_time=scenario.cfg.value_of_time)
         self.observer = observer or Observer()
         self.record = record
         self.possible_agents = scenario.agent_ids
@@ -123,7 +121,9 @@ class ChargingEnv:
         sim, cfg = self.sim, self.reward_cfg
         step_h = sim.clock.step_hours
         eff = sim.cfg.charging_efficiency
-        before = {ev.ev_id: (ev.cost, ev.energy_drawn_kwh, ev.shortfall_kwh) for ev in sim.evs}
+        # energy money only: fixed fees (home charger, station share) don't depend on the actions
+        paid_so_far = lambda ev: ev.cost - sim.fixed_paid(ev.ev_id)
+        before = {ev.ev_id: (paid_so_far(ev), ev.energy_drawn_kwh, ev.shortfall_kwh) for ev in sim.evs}
         old = self._obs
         self._strategy.set_step({a: int(actions.get(a, WAIT)) for a in self.agents}, old)
         sim.step()
@@ -135,11 +135,12 @@ class ChargingEnv:
             cost0, drawn0, short0 = before[a]
             grid = ev.energy_drawn_kwh - drawn0
             outcome = StepOutcome(
-                paid=ev.cost - cost0, grid_kwh=grid, stored_kwh=grid * eff,
+                paid=paid_so_far(ev) - cost0, grid_kwh=grid, stored_kwh=grid * eff,
                 trip_hours=step_h if old[a].on_visit or self._obs[a].on_visit else 0.0,
                 below_buffer_kwh=self._obs[a].below_buffer_kwh,
                 shortfall_kwh=ev.shortfall_kwh - short0,
-                gap_before_kwh=old[a].gap_kwh, ref_price=old[a].ref_price, step_hours=step_h)
+                gap_before_kwh=old[a].gap_kwh, ref_price=old[a].ref_price, step_hours=step_h,
+                value_of_time=old[a].value_of_time)
             parts[a] = reward_parts(outcome, cfg)
             rewards[a] = float(sum(parts[a].values()))
         done = sim.clock.done

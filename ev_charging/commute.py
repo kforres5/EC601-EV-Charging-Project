@@ -5,9 +5,12 @@ Every EV has a driver (driver.py) who lives this weekday schedule:
 
     home --(commute)--> work [work hours] --(commute)--> home
 
-and can add detours to public stations from home (itinerary.py):
+plus, optionally, errands and weekend trips from NHTS (errands.py; parked away
+from home, no charging). The driver can add trips to public stations
+(itinerary.py), from home or as a stop on the way home from work or a trip:
 
     home --(detour)--> public station [charge] --(detour)--> home
+    work / errand --> public station [charge] --> home   (the extra driving is small)
 
 Sites (sites.py):
   - Home: each driver's own charger: Level 2 (7.2 kW), Level 1 (1.4 kW) or none.
@@ -24,7 +27,8 @@ Sites (sites.py):
   - Public stations (cfg.public): Level 2 and DC fast, first come, first served.
     Drivers pay the posted price (dataset/charger_prices_summary.csv); each
     station pays its own utility bill (Rate 27 for L2, Rate EV-L for DC fast).
-    A visit is booked by the driver's strategy while the car is at home. It
+    A visit is booked by the driver's strategy while the car is at home, or in
+    the last step at work before the driver leaves (a stop on the way home). It
     must start within cfg.public_visit_hours and end back home before the
     driver's next departure. The car charges at full power until it has added
     the visit's target, or until it must leave (max dwell, or time to get home).
@@ -57,7 +61,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from typing import Optional
 
@@ -103,10 +107,11 @@ class CommuteEVResult:
     public_kwh: float = 0.0
     public_cost: float = 0.0
     public_visits: int = 0
+    way_home_visits: int = 0        # of which: stops on the way home (from work or a trip)
     public_hours: float = 0.0       # time spent on public visits, detours included
     public_waiting_hours: float = 0.0
     public_kwh_by_kind: dict = field(default_factory=dict)   # {"L2": .., "DCFC": ..}
-    value_of_time: float = 0.0      # $/hour (cfg.value_of_time), for time_cost
+    value_of_time: float = 0.0      # $/hour, this driver's (or the fleet's), for time_cost
 
     @property
     def time_cost(self) -> float:
@@ -126,6 +131,12 @@ class CommuteEVResult:
     @property
     def cost(self) -> float:
         return self.energy_cost + self.home_fixed_cost + self.public_fixed_cost
+
+    @property
+    def fixed_cost(self) -> float:
+        """Network + maintenance fees: the home L2 charger's daily fee and this
+        driver's share of public stations' daily fees. Not part of $/kWh."""
+        return self.home_fixed_cost + self.public_fixed_cost
 
     @property
     def avg_price_per_kwh(self) -> float:
@@ -202,7 +213,24 @@ class CommuteResult:
 
     @property
     def total_cost(self) -> float:
+        """What all drivers paid: energy + fixed fees (home L2 charger, public station share)."""
         return sum(r.cost for r in self.ev_results)
+
+    @property
+    def energy_cost(self) -> float:
+        """What all drivers paid for energy alone. Strategies are compared on
+        energy_cost / energy_kwh: the fixed fees don't depend on when or where they charge."""
+        return sum(r.energy_cost for r in self.ev_results)
+
+    @property
+    def energy_kwh(self) -> float:
+        return sum(r.energy_kwh for r in self.ev_results)
+
+    @property
+    def price_per_kwh(self) -> float:
+        """Energy $/kWh over all drivers (fixed fees excluded)."""
+        kwh = self.energy_kwh
+        return self.energy_cost / kwh if kwh else 0.0
 
     @property
     def time_cost(self) -> float:
@@ -247,18 +275,59 @@ class PlanningView:
         self.step = sim.clock.step
         self.step_hours = sim.clock.step_hours
         self.efficiency = sim.cfg.charging_efficiency
-        self.value_of_time = sim.cfg.value_of_time
+        self.itinerary: Itinerary = sim.itinerary[ev.ev_id]
+        # $/hour of this driver's time on public trips: their own, else the fleet's (A7)
+        self.value_of_time = self.itinerary.driver.value_of_time_per_hour
         self.buffer_kwh = sim.cfg.soc_buffer * ev.battery_kwh
         self.cap_kwh = ev.required_soc * ev.battery_kwh
         self.home: Optional[Site] = sim.homes.get(ev.ev_id)
         self.work: Site = sim.work
         self.public_stations: list[Site] = list(sim.public.values())
-        self.itinerary: Itinerary = sim.itinerary[ev.ev_id]
 
     # -- the car's own situation right now (what its driver can see)
     @property
     def location(self) -> Location:
         return self.itinerary.location_at(self.now)
+
+    @property
+    def heading_home_now(self) -> bool:
+        """At work or on an errand / trip, and the driver heads home before the next
+        step: the moment a strategy can book a stop on the way home."""
+        return self._sim._heading_home(self.ev, self.now) is not None
+
+    @property
+    def leaving_work_now(self) -> bool:
+        """Same as heading_home_now (kept for older code): from work or from a trip."""
+        return self.heading_home_now
+
+    def visit_trip(self, station: Site) -> tuple[float, float]:
+        """(hours, miles) a visit to `station` booked now adds to the driver's
+        routine, not counting the stay: from home, the detour both ways; on the way
+        home from work or a trip, the extra over driving straight home."""
+        if self.heading_home_now:
+            return station.way_home_detour.total_seconds() / 3600, station.way_home_detour_miles
+        return 2 * station.detour.total_seconds() / 3600, 2 * station.detour_miles
+
+    @property
+    def lookahead_from(self) -> datetime:
+        """Where a public-charging look-ahead ("the next 24 hours") starts: now at
+        home; when the driver gets home if it is heading home now (from work or a
+        trip). So a stop on the way home is booked for the same need a visit from
+        home would be, a little earlier, instead of waiting until the car is home."""
+        trip = self._sim._heading_home(self.ev, self.now)
+        return self.now if trip is None else trip["home"]
+
+    def home_hours_ahead(self) -> float:
+        """Hours the car will be at home from now (or from getting home, if it is
+        heading home now) until the routine next takes it away."""
+        itin, now = self.itinerary, self.now
+        if self.location is Location.HOME:
+            return (itin.next_home_departure(now) - now).total_seconds() / 3600
+        trip = self._sim._heading_home(self.ev, now)
+        if trip is None:
+            return 0.0
+        home = trip["home"]
+        return (itin.next_home_departure(home) - home).total_seconds() / 3600
 
     @property
     def plugged_site(self) -> Optional[Site]:
@@ -308,9 +377,11 @@ class PlanningView:
         return max(0.0, limit.total_seconds() / 3600 - used)
 
     def visit_window(self, station: Site) -> Optional[tuple[datetime, datetime]]:
-        """(plug-in time, latest_depart) if the driver can leave home for `station`
-        now, else None (not at home, outside visit hours, or no time before the next trip)."""
-        return self._sim._visit_window(self.ev, station, self.now)
+        """(plug-in time, latest_depart) if the driver can head to `station` now
+        (from home, or on the way home from work or a trip), else None (somewhere else,
+        outside visit hours, or no time before the next trip)."""
+        plan = self._sim._visit_plan(self.ev, station, self.now)
+        return None if plan is None else (plan["plug"], plan["latest"])
 
     def drive_kwh(self, start: datetime, end: datetime) -> float:
         return self.itinerary.driving_miles(start, end) * self.ev.kwh_per_mile
@@ -388,6 +459,15 @@ class FleetView:
     def itinerary(self, ev: EV) -> Itinerary:
         return self._sim.itinerary[ev.ev_id]
 
+    def way_home_stop(self, ev: EV, station: Site, t: datetime) -> Optional[dict]:
+        """How a stop at `station` on the way home would go if booked at step t (the
+        last step at work or on a trip), as CommuteSimulation would book it: leave,
+        plug-in time, latest departure, driving back. None if the car isn't heading
+        home from work or a trip at t, or the stop doesn't fit."""
+        if self._sim._heading_home(ev, t) is None:
+            return None
+        return self._sim._visit_plan(ev, station, t, booked_check=False)
+
     def plugged_at(self, ev: EV) -> Optional[Site]:
         return self._sim._plugged.get(ev.ev_id)
 
@@ -404,7 +484,7 @@ class FleetView:
 
 def site_peak_hour(site: Site) -> int:
     peak = getattr(site.supply, "peak", None)
-    return peak.start_hour if peak is not None else 12
+    return peak.reference_hour if peak is not None else 12
 
 
 # ------------------------------------------------------------------ simulation
@@ -456,7 +536,10 @@ class CommuteSimulation:
         if site is not None:
             self.homes[ev.ev_id] = site
         self.home_type[ev.ev_id] = home_charger
-        self.itinerary[ev.ev_id] = Itinerary(ev.driver)
+        driver = ev.driver
+        if driver.value_of_time_per_hour is None:      # no value of its own: the fleet's (A7)
+            driver = replace(driver, value_of_time_per_hour=self.cfg.value_of_time)
+        self.itinerary[ev.ev_id] = Itinerary(driver)
         self.evs.append(ev)
         self._stats[ev.ev_id] = defaultdict(float, min_soc=ev.soc)
 
@@ -478,9 +561,6 @@ class CommuteSimulation:
 
     def finish(self) -> CommuteResult:
         """Results so far (call once, after the last step)."""
-            self._step()
-            self.clock.advance()
-            steps += 1
         self._settle_public_fees()
         self._record(self.clock.now, {}, closing=True)
         return self._collect(self.steps_run)
@@ -501,18 +581,64 @@ class CommuteSimulation:
             site.station.unplug(ev)
         self._idle_since.pop(ev.ev_id, None)
 
+    def _heading_home(self, ev: EV, now: datetime) -> Optional[dict]:
+        """If the car is at work or parked on an errand / trip now and the routine
+        drives it home before the next step (now < leave <= now + step):
+        {"origin": WORK or ERRAND, "leave", "rest": driving time home, "rest_miles",
+        "home": when it would get home}. Else None."""
+        itin = self.itinerary[ev.ev_id]
+        loc = itin.location_at(now)
+        if loc not in (Location.WORK, Location.ERRAND):
+            return None
+        pieces = itin.driver.pieces(now.date())
+        for i, (s, e, where, _) in enumerate(pieces):
+            if s <= now < e:
+                if where is not loc or not now < e <= now + self.clock.step or i + 1 >= len(pieces):
+                    return None
+                ds, de, dloc, dmiles = pieces[i + 1]
+                if dloc is not Location.DRIVING:
+                    return None
+                return {"origin": loc, "leave": e, "rest": de - ds, "rest_miles": dmiles, "home": de}
+        return None
+
     def _visit_window(self, ev: EV, station: Site, now: datetime):
+        plan = self._visit_plan(ev, station, now)
+        return None if plan is None else (plan["plug"], plan["latest"])
+
+    def _visit_plan(self, ev: EV, station: Site, now: datetime, booked_check: bool = True) -> Optional[dict]:
+        """How a visit to `station` booked now would go: from home if the car is home,
+        a stop on the way home if it heads home from work or a trip this step. None if
+        it can't. booked_check=False skips the "no other visit booked" test (the
+        central controller uses it to plan ahead)."""
         itin = self.itinerary[ev.ev_id]
         a, b = self.cfg.public_visit_hours
-        if (itin.location_at(now) is not Location.HOME or itin.active_visit(now) is not None
-                or not a <= now.hour < b):
+        if booked_check and (itin.active_visit(now) is not None or any(v.leave >= now for v in itin.visits)):
             return None
-        arrive = self._plug_time(now + station.detour)
-        latest = min(arrive + station.max_dwell, itin.next_home_departure(now) - station.detour)
-        latest = self._floor_step(latest)
-        if latest - arrive < self.clock.step:
+        loc = itin.location_at(now)
+        if loc is Location.HOME:
+            leave, origin = now, Location.HOME
+            out, out_mi = station.detour, station.detour_miles
+            back, back_mi = station.detour, station.detour_miles
+            routine = timedelta(0)
+            next_out = itin.next_home_departure(now)
+        else:
+            trip = self._heading_home(ev, now)
+            if trip is None:
+                return None
+            origin, leave = trip["origin"], trip["leave"]
+            half, half_mi = station.way_home_detour / 2, station.way_home_detour_miles / 2
+            out, out_mi = half, half_mi
+            back, back_mi = trip["rest"] + half, trip["rest_miles"] + half_mi
+            routine = trip["rest"]
+            next_out = itin.next_home_departure(trip["home"])
+        if not a <= leave.hour < b:
             return None
-        return arrive, latest
+        plug = self._plug_time(leave + out)
+        latest = self._floor_step(min(plug + station.max_dwell, next_out - back))
+        if latest - plug < self.clock.step:
+            return None
+        return {"origin": origin, "leave": leave, "plug": plug, "latest": latest, "out_time": out,
+                "out_miles": out_mi, "back_time": back, "back_miles": back_mi, "routine": routine}
 
     def _floor_step(self, t: datetime) -> datetime:
         steps = (t - self.cfg.start) // self.clock.step
@@ -527,15 +653,20 @@ class CommuteSimulation:
         station = self.public.get(station_name)
         if station is None or target_kwh <= _EPS:
             return False
-        window = self._visit_window(ev, station, now)
-        if window is None:
+        plan = self._visit_plan(ev, station, now)
+        if plan is None:
             return False
-        plug, latest = window
+        plug, latest = plan["plug"], plan["latest"]
         view = PlanningView(self, ev)
         steps = math.ceil(target_kwh / max(view.power_kw(station) * self.clock.step_hours, _EPS) - 1e-9)
         planned = min(latest, plug + max(1, steps) * self.clock.step)
-        self.itinerary[ev.ev_id].visits.append(Visit(station, now, target_kwh, latest, planned))
+        self.itinerary[ev.ev_id].visits.append(Visit(
+            station, plan["leave"], target_kwh, latest, planned, origin=plan["origin"],
+            out_time=plan["out_time"], out_miles=plan["out_miles"], back_time=plan["back_time"],
+            back_miles=plan["back_miles"], routine_time=plan["routine"]))
         self._stats[ev.ev_id]["public_visits"] += 1
+        if plan["origin"] is not Location.HOME:
+            self._stats[ev.ev_id]["way_home_visits"] += 1
         return True
 
     # ------------------------------------------------------------ one step
@@ -567,11 +698,11 @@ class CommuteSimulation:
             if visit is not None and visit.depart is None and visit.arrive <= now:
                 if visit.charged_kwh >= visit.target_kwh - 1e-6 or ev.is_done or now >= visit.latest_depart:
                     visit.depart = now
-                    stay = (visit.back - visit.leave).total_seconds() / 3600
-                    self._stats[ev.ev_id]["public_hours"] += stay
+                    self._stats[ev.ev_id]["public_hours"] += visit.duration_hours
                 elif now >= visit.planned_depart:
                     visit.planned_depart = min(visit.latest_depart, now + self.clock.step)
-            elif visit is None and self.public and itin.location_at(now) is Location.HOME:
+            elif visit is None and self.public and (itin.location_at(now) is Location.HOME
+                                                    or self._heading_home(ev, now) is not None):
                 req = ev.strategy.public_visit(ev, PlanningView(self, ev))
                 if req is not None:
                     self._book_visit(ev, req[0], req[1], now)
@@ -738,6 +869,11 @@ class CommuteSimulation:
                         s["trips_below_buffer"] += 1
             s["min_soc"] = min(s["min_soc"], ev.soc)
 
+    def fixed_paid(self, ev_id: str) -> float:
+        """Fixed fees (home charger, public station share) charged to this car so far."""
+        s = self._stats[ev_id]
+        return s["home_fixed_cost"] + s["public_fixed_cost"]
+
     def _work_hours_left(self, ev: EV, day: date) -> float:
         return PlanningView(self, ev).work_hours_left(day)
 
@@ -785,7 +921,7 @@ class CommuteSimulation:
             return EVState.IDLE
         if loc is Location.DRIVING:
             return EVState.DRIVING
-        if loc in (Location.WORK, Location.PUBLIC):
+        if loc in (Location.WORK, Location.PUBLIC, Location.ERRAND):
             return EVState.WAITING if ev.ev_id in self._waiting else EVState.PARKED
         return EVState.AWAY
 
@@ -849,10 +985,11 @@ class CommuteSimulation:
                 releases=int(s["releases"]),
                 public_kwh=s["public_kwh"], public_cost=s["public_cost"],
                 public_visits=int(s["public_visits"]), public_hours=s["public_hours"],
+                way_home_visits=int(s["way_home_visits"]),
                 public_waiting_hours=s["public_waiting_hours"],
                 public_kwh_by_kind={k: s[f"public_kwh_{k}"] for k in ("L2", "DCFC")
                                     if s[f"public_kwh_{k}"] > 0},
-                value_of_time=self.cfg.value_of_time,
+                value_of_time=self.itinerary[ev.ev_id].driver.value_of_time_per_hour,
                 public_fixed_cost=s["public_fixed_cost"],
                 home_fixed_cost=s["home_fixed_cost"],
             ))

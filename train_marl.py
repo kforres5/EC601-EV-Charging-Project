@@ -181,7 +181,7 @@ def run(a, folder: Path, resumed) -> None:
     print(f"Training: {episodes} episodes of {a.episode_days} days = {episodes * a.episode_days} simulated days, "
           f"starting on Mondays from {scenario.starts[0]:%Y-%m-%d} to {scenario.starts[-1]:%Y-%m-%d}; "
           f"starting SOC {scenario.soc_range[0]:.0%}-{scenario.soc_range[1]:.0%}")
-    print(f"Reward: value of time ${a.value_of_time:g}/h, buffer penalty ${reward.buffer_penalty:g}/kWh-hour, "
+    print(f"Reward: value of time ${a.value_of_time:g}/h (drivers without their own), buffer penalty ${reward.buffer_penalty:g}/kWh-hour, "
           f"shortfall ${reward.shortfall_penalty:g}/kWh, goal credit ${reward.goal_credit:g}/kWh, "
           + (f"energy valued at reference price + ${reward.energy_margin:g}/kWh"
              if reward.energy_margin is not None else "plain money (energy not valued)"))

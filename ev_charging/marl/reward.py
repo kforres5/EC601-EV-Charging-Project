@@ -10,7 +10,11 @@ Each 15-minute step, for each driver:
              + goal credit x kWh added while short of the goal
 
 The first four lines are the objective in Modeling_Assumptions.md: money + time,
-with a penalty for missing the charge goal. The last two make it learnable:
+with a penalty for missing the charge goal. "Money" is what the driver pays for
+energy. Fixed fees (the home Level 2 charger's daily network + maintenance fee, a
+share of public stations' daily fees) are left out: the home fee is the same
+whatever the agent does, and the station share is settled a day later, so it
+would only add noise. Greedy and central ignore them too. The last two make it learnable:
 
   - Energy value. With "minus money paid" alone, the best move in any one step
     is not to charge, and the cost of that only shows up days later. So energy
@@ -36,8 +40,8 @@ from dataclasses import asdict, dataclass
 @dataclass(frozen=True)
 class RewardConfig:
     # $/hour of the driver's time on a public charging trip (driving there and back,
-    # waiting, charging). None = the scenario's CommuteConfig.value_of_time, the same
-    # value greedy and the centralized controller use (A7).
+    # waiting, charging). None = each driver's own value (DriverProfile.value_of_time_per_hour,
+    # else CommuteConfig.value_of_time), the same value greedy and the centralized controller use (A7).
     value_of_time: float | None = None
     # $ per kWh below the buffer, per hour spent there (A8). PLACEHOLDER: tuned so
     # that being below the buffer for a workday costs more than any charging option.
@@ -58,7 +62,7 @@ class RewardConfig:
 @dataclass
 class StepOutcome:
     """What happened to one car during one step (measured by the environment)."""
-    paid: float                 # $
+    paid: float                 # $ for energy (fixed fees left out: they don't depend on actions)
     grid_kwh: float             # kWh bought (grid side)
     stored_kwh: float           # kWh added to the battery
     trip_hours: float           # hours on a public charging trip
@@ -67,6 +71,7 @@ class StepOutcome:
     gap_before_kwh: float       # kWh short of the goal at the start of the step
     ref_price: float            # the driver's reference price at the start of the step
     step_hours: float
+    value_of_time: float = 0.0  # this driver's $/hour (used when RewardConfig.value_of_time is None)
 
 
 def reward_parts(o: StepOutcome, cfg: RewardConfig) -> dict[str, float]:
@@ -76,7 +81,7 @@ def reward_parts(o: StepOutcome, cfg: RewardConfig) -> dict[str, float]:
         energy = (o.ref_price + cfg.energy_margin) * o.grid_kwh
     return {
         "money": -o.paid,
-        "time": -(cfg.value_of_time or 0.0) * o.trip_hours,
+        "time": -(cfg.value_of_time if cfg.value_of_time is not None else o.value_of_time) * o.trip_hours,
         "buffer": -cfg.buffer_penalty * o.below_buffer_kwh * o.step_hours,
         "shortfall": -cfg.shortfall_penalty * o.shortfall_kwh,
         "energy_value": energy,

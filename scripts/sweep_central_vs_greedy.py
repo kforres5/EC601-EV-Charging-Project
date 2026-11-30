@@ -50,6 +50,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--days", type=int, default=7)
     ap.add_argument("--soc", type=float, default=0.5)
     ap.add_argument("--seed", type=int, default=3, help="NHTS driver sample")
+    ap.add_argument("--errands", action=argparse.BooleanOptionalAction, default=True,
+                    help="NHTS 2022 errands and weekend trips (on by default)")
     ap.add_argument("--solver-time-limit", type=float, default=30)
     ap.add_argument("--out", type=Path, default=REPO_ROOT / "outputs")
     return ap
@@ -61,6 +63,10 @@ def run_pair(start, work_price, chargers, no_home, a):
                         work=WorkHubConfig(num_chargers=chargers, driver_price_per_kwh=work_price),
                         home=HomeChargingConfig(no_home_share=no_home))
     profiles = sample_driver_profiles(a.evs, seed=a.seed)
+    if a.errands:
+        from dataclasses import replace
+        from ev_charging.errands import errand_models
+        profiles = [replace(p, errands=m) for p, m in zip(profiles, errand_models(a.evs, seed=a.seed))]
     types = assign_home_chargers(a.evs, cfg.home.shares)
     rows = {}
     for name in ("greedy", "central"):
@@ -76,8 +82,8 @@ def run_pair(start, work_price, chargers, no_home, a):
         kwh = sum(x.energy_kwh for x in e)
         rows[name] = dict(
             start=start, work_price=work_price, chargers=chargers, no_home=no_home, strategy=name,
-            cost=round(r.total_cost, 2), kwh=round(kwh, 1),
-            per_kwh=round(r.total_cost / kwh, 4) if kwh else 0.0,
+            cost=round(r.energy_cost, 2), kwh=round(kwh, 1),      # energy only (fixed fees apart)
+            per_kwh=round(r.energy_cost / kwh, 4) if kwh else 0.0,
             home_kwh=round(sum(x.home_kwh for x in e), 1), work_kwh=round(sum(x.work_kwh for x in e), 1),
             public_kwh=round(sum(x.public_kwh for x in e), 1),
             on_peak_kwh=round(sum(x.on_peak_kwh for x in e), 1),

@@ -10,8 +10,8 @@ points at the same controller.
 Decisions (see the plan doc for why):
   1. Objective: what drivers pay (kWh x the price at that site), plus a penalty
      for each kWh below the charge-goal buffer, plus small per-session costs.
-     With a value of time (cfg.value_of_time, A7) a public trip also costs the
-     driver's time: both detours and every slot at the station.
+     With a value of time (A7: each driver's own, else cfg.value_of_time) a public
+     trip also costs the driver's time: both detours and every slot at the station.
      objective="system" (optional) minimizes the electricity bills instead: what
      each site pays its utility per kWh (homes, the work hub, public stations),
      plus each site's demand charge on any new monthly peak it sets. Driver fees
@@ -19,7 +19,9 @@ Decisions (see the plan doc for why):
   2. Prices: only what's posted. Same day-ahead rule as greedy
      (PlanningView.price_forecast): on-peak known through tomorrow, off-peak for
      the month, flat work / public prices.
-  3. Public stations are planned too.
+  3. Public stations are planned too: by default as stops on the way home from
+     work or from an errand / weekend trip (home_visits=False); with
+     home_visits=True also as separate trips from home.
 
 What it sees (FleetView, commute.py): every car's charge, schedule, home charger,
 work-charging use today and visits under way; every site's chargers.
@@ -31,14 +33,21 @@ Model, per car i and 15-minute slot k (k = 0 is the current step):
                 charger, start[i,k] = a work session starts
   p[i,j,k]      kWh added at public station j; occ[i,j,k] = charging there,
                 go[i,j,k] = leaves home for j in slot k-1 and plugs in at slot k
+  stop[i,j,e]   stops at j on the way home from event e (the last slot at work or
+                on a trip); then occ / p for the slots from its plug-in time
   slack[i,k]    kWh below the buffer (heavily penalized)
   E[k+1] = E[k] + h + w + sum p + (visit already under way) - driving - detours
   E[k] + charge in slot k <= target;  E[k+1] + slack >= buffer
   work: sum_i on <= chargers; one session per day; plugged hours <= daily limit
-  public: sum_i occ <= chargers; one visit per stretch at home; at most the
-          station's longest stay; only from home, leaving within visit hours,
-          back before the next commute; no home charging while away
-How a planned visit maps onto the simulation: the car leaves home at slot k-1,
+  public: sum_i occ <= chargers; one visit at a time; at most the station's
+          longest stay; leaving within visit hours, back home before the routine
+          next takes the car away; no home charging while away
+          way home: one stop per event; plug-in and latest departure exactly as the
+          simulation would book it (FleetView.way_home_stop); the extra driving is
+          counted in the event slot; charging slots run from the plug-in slot on
+          from home (home_visits=True): one visit per stretch at home
+How a planned visit maps onto the simulation: a way-home stop is booked in the
+event slot and charges in its slots. A trip from home leaves at slot k-1,
 plugs in at slot k (the simulation's _plug_time), charges in slots k..e, and
 drives home in slot e+1. Both detour legs are counted at slot k-1.
 
@@ -158,11 +167,13 @@ class CentralController:
                  mip_gap: float = 0.01, goal_penalty: float = 2.0, work_session_cost: float = 0.01,
                  work_slot_cost: float = 0.001, visit_cost: float = 0.05, drift_kwh: float = 0.05,
                  public: str = "as_needed", binary_hours: float = 48.0,
-                 objective: str = "drivers") -> None:
+                 objective: str = "drivers", home_visits: bool = False) -> None:
         """fleet: CommuteSimulation.fleet_view(). goal_penalty is $ per kWh below the
         buffer per 15-minute slot (far above any price, so the goal wins when it can).
         Session / slot / visit costs are small tie-breakers that stop pointless
-        plug-ins, charger hogging and trips."""
+        plug-ins, charger hogging and trips. Public charging is planned as stops on
+        the way home from work or a trip; home_visits=True also allows separate
+        trips from home."""
         self.fleet = fleet
         self.horizon = timedelta(hours=horizon_hours)
         self.time_limit = time_limit
@@ -179,6 +190,7 @@ class CentralController:
         self.objective = objective
         self.public = public
         self.binary_hours = binary_hours
+        self.home_visits = home_visits
         self.plan: Optional[FleetPlan] = None
         self._checked_at: Optional[datetime] = None
         # stats for summaries
@@ -308,7 +320,6 @@ class CentralController:
         stations = fv.public_stations
         m = _Model()
 
-        vot = cfg.value_of_time
         system = self.objective == "system"
         load_at = defaultdict(list)             # (site name, k) -> [kWh vars] (system objective)
         work_on_at = defaultdict(list)          # k -> [on vars]
@@ -319,6 +330,7 @@ class CentralController:
         for ev in fv.evs:
             view = fv.view(ev)
             itin = fv.itinerary(ev)
+            vot = view.value_of_time                # this driver's $/hour on public trips
             floor, cap = view.buffer_kwh, view.cap_kwh
             loc = [itin.location_at(t) for t in times]
             home_hours = [sh * itin.fraction_at(Location.HOME, t, t + step) if loc[k] is Location.HOME else 0.0
@@ -408,7 +420,7 @@ class CentralController:
             occ = [[None] * n for _ in stations]
             go = [[None] * n for _ in stations]
             stretch_go = defaultdict(list)
-            for j, st in enumerate(stations if ev.ev_id in public_for else []):
+            for j, st in enumerate(stations if (ev.ev_id in public_for and self.home_visits) else []):
                 power = view.power_kw(st) * sh
                 longest = max(1, int(st.max_dwell / step))
                 detour_kwh = 2 * st.detour_miles * ev.kwh_per_mile
@@ -439,8 +451,56 @@ class CentralController:
                     m.row([(v, 1.0) for v in vars_], ub=longest)
             for vars_ in stretch_go.values():
                 m.row([(v, 1.0) for v in vars_], ub=1.0)       # one visit per stretch at home
+
+            # ---- public stations: stops on the way home from work or a trip
+            wh_p = defaultdict(list)            # k -> kWh vars at a station (way-home stops)
+            wh_occ = defaultdict(list)          # k -> occ vars
+            wh_extra = defaultdict(list)        # k -> (stop var, extra kWh driven)
+            wh_block = defaultdict(list)        # k -> vars that keep the car away from home
+            stops = []                          # (event slot, station, stop var, {k: (occ, p)})
+            for kb in range(n - 1 if ev.ev_id in public_for else 0):
+                event = []
+                for j, st in enumerate(stations):
+                    plan = fv.way_home_stop(ev, st, times[kb])
+                    if plan is None:
+                        continue
+                    kp = int(round((plan["plug"] - now) / step))
+                    kl = min(n, int(round((plan["latest"] - now) / step)))
+                    if not kb < kp < kl:
+                        continue
+                    power = view.power_kw(st) * sh
+                    extra_h = (plan["out_time"] + plan["back_time"] - plan["routine"]).total_seconds() / 3600
+                    g = choice(kb, self.visit_cost + vot * extra_h)
+                    wh_extra[kb].append((g, st.way_home_detour_miles * ev.kwh_per_mile))
+                    event.append(g)
+                    for k in range(kb + 1, kp):
+                        wh_block[k].append(g)
+                    back_slots = math.ceil(plan["back_time"] / step)
+                    # at[k]: the car is at the station (from arrival on, no gaps): waiting
+                    # for a charger, then charging (o[k]) until it leaves
+                    slots, prev_at, prev_o = {}, g, None
+                    for k in range(kp, kl):
+                        at = choice(k, vot * sh)                 # the driver's time at the station
+                        o = choice(k, 1e-5)
+                        p = m.var(ub=power, cost=self._price(view, st, times[k]) / eff)
+                        m.row([(p, 1.0), (o, -power)], ub=0.0)
+                        m.row([(at, 1.0), (prev_at, -1.0)], ub=0.0)
+                        m.row([(o, 1.0), (at, -1.0)], ub=0.0)
+                        if prev_o is not None:          # once plugged in, stays until it leaves
+                            m.row([(o, 1.0), (prev_o, -1.0), (at, -1.0)], lb=-1.0)
+                        load_at[(st.name, k)].append(p)
+                        occ_at[(st.name, k)].append(o)
+                        wh_p[k].append(p)
+                        wh_occ[k].append(at)
+                        for kk in range(k, min(n, k + back_slots + 1)):
+                            wh_block[kk].append(at)         # at the station, then driving home
+                        slots[k] = (o, p)
+                        prev_at, prev_o = at, o
+                    stops.append((kb, st, g, slots))
+                if len(event) > 1:
+                    m.row([(v, 1.0) for v in event], ub=1.0)   # one stop per trip home
             for k in range(n):
-                here = [occ[j][k] for j in range(len(stations)) if occ[j][k] is not None]
+                here = [occ[j][k] for j in range(len(stations)) if occ[j][k] is not None] + wh_occ[k]
                 if len(here) > 1:
                     m.row([(v, 1.0) for v in here], ub=1.0)
                 # no home charging while charging at a station, or driving there / back
@@ -454,18 +514,23 @@ class CentralController:
                     leaving = [go[j][k + 1] for j in range(len(stations)) if k + 1 < n and go[j][k + 1] is not None]
                     if leaving:
                         m.row([(h[k], 1.0)] + [(v, hk) for v in leaving], ub=hk)
+                    for v in wh_block[k]:           # away on a way-home stop
+                        m.row([(h[k], 1.0), (v, hk)], ub=hk)
 
             # ---- battery
             for k in range(n):
                 charge = [(x, 1.0) for x in (h[k], w[k]) if x is not None]
                 charge += [(p_pub[j][k], 1.0) for j in range(len(stations)) if p_pub[j][k] is not None]
+                charge += [(p, 1.0) for p in wh_p[k]]
                 detours = [(go[j][k + 1], 2 * st.detour_miles * ev.kwh_per_mile)
                            for j, st in enumerate(stations) if k + 1 < n and go[j][k + 1] is not None]
+                detours += [(g, kwh) for g, kwh in wh_extra[k] if kwh > 0]
                 m.row([(E[k + 1], 1.0), (E[k], -1.0)] + [(x, -c) for x, c in charge] + detours,
                       lb=fixed[k] - drive[k], ub=fixed[k] - drive[k])
                 m.row([(E[k], 1.0)] + charge, ub=max(cap - fixed[k], 0.0) if charge else _INF)
                 m.row([(E[k + 1], 1.0), (slack[k + 1], 1.0)], lb=floor)
-            keys[ev.ev_id] = dict(E=E, h=h, w=w, on=on, p=p_pub, occ=occ, go=go, slack=slack)
+            keys[ev.ev_id] = dict(E=E, h=h, w=w, on=on, p=p_pub, occ=occ, go=go, slack=slack,
+                                  stops=stops, wh_p=wh_p)
 
         for k, vars_ in work_on_at.items():
             if len(vars_) > n_work:
@@ -504,6 +569,13 @@ class CentralController:
             kv = keys[ev.ev_id]
             visits = {}
             pub = np.zeros(n)
+            for k, ps in kv["wh_p"].items():
+                pub[k] += sum(max(0.0, val(p)) for p in ps)
+            for kb, st, g, slots in kv["stops"]:
+                if x[g] > 0.5:
+                    kwh = sum(max(0.0, val(p)) for o, p in slots.values() if x[o] > 0.5)
+                    if kwh > 1e-6:
+                        visits[kb] = (st.name, kwh)
             for j, st in enumerate(stations):
                 for k in range(n):
                     pub[k] += max(0.0, val(kv["p"][j][k]))

@@ -140,9 +140,11 @@ def summarize(results: list[CommuteResult]) -> dict:
     """Totals over one or more runs of the same drivers."""
     evs = [e for r in results for e in r.ev_results]
     kwh = sum(e.energy_kwh for e in evs)
-    cost = sum(e.cost for e in evs)
-    return {
-        "cost": cost, "kwh": kwh, "per_kwh": cost / kwh if kwh else 0.0,
+    energy = sum(e.energy_cost for e in evs)
+    fixed = sum(e.fixed_cost for e in evs)
+    return {   # per_kwh: energy only (fixed fees don't depend on the strategy)
+        "cost": energy + fixed, "energy_cost": energy, "fixed_cost": fixed,
+        "kwh": kwh, "per_kwh": energy / kwh if kwh else 0.0,
         "on_peak_share": sum(e.on_peak_kwh for e in evs) / kwh if kwh else 0.0,
         "work_kwh": sum(e.work_kwh for e in evs), "public_kwh": sum(e.public_kwh for e in evs),
         "public_hours": sum(e.public_hours for e in evs),
@@ -157,13 +159,24 @@ def summarize(results: list[CommuteResult]) -> dict:
 def _profile_dict(p: DriverProfile) -> dict:
     return {"work_start": p.work_start.strftime("%H:%M"), "work_end": p.work_end.strftime("%H:%M"),
             "commute_miles": p.commute_miles, "commute_minutes": p.commute_minutes,
-            "work_days": list(p.work_days)}
+            "work_days": list(p.work_days), "value_of_time_per_hour": p.value_of_time_per_hour,
+            "errand_seed": p.errands.seed if p.errands is not None else None,
+            "errand_region": p.errands.pool.region if p.errands is not None else None}
 
 
 def _profile(d: dict) -> DriverProfile:
     return DriverProfile(work_start=time.fromisoformat(d["work_start"]), work_end=time.fromisoformat(d["work_end"]),
                          commute_miles=d["commute_miles"], commute_minutes=d["commute_minutes"],
-                         work_days=tuple(d["work_days"]))
+                         work_days=tuple(d["work_days"]),
+                         value_of_time_per_hour=d.get("value_of_time_per_hour"),
+                         errands=_errands(d))
+
+
+def _errands(d: dict):
+    if d.get("errand_seed") is None:
+        return None
+    from ..errands import ErrandModel, load_errand_pool
+    return ErrandModel(load_errand_pool(d.get("errand_region")), int(d["errand_seed"]))
 
 
 def save_checkpoint(folder: Path | str, learners: dict, scenario: Scenario, observer: Observer,

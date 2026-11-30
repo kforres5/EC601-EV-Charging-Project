@@ -163,6 +163,9 @@ def build_commute_dashboard(result, interactive: bool = False, title: Optional[s
                 elif state is EVState.DRIVING:
                     ax_gantt.broken_barh([(a, w)], (y - 0.06, 0.12), facecolors=c,
                                          edgecolors="none", zorder=2)
+                elif loc == "errand":
+                    ax_gantt.broken_barh([(a, w)], (y - 0.12, 0.24), facecolors="none", edgecolors=c,
+                                         lw=0.8, zorder=2)
         ax_gantt.set_yticks(range(n), [f"{e} ({homes[e]} home)" if homes[e] != "none"
                                        else f"{e} (no home)" for e in reversed(ev_ids)])
         ax_gantt.set_ylim(-0.7, n - 0.3)
@@ -175,6 +178,7 @@ def build_commute_dashboard(result, interactive: bool = False, title: Optional[s
             Patch(facecolor=style.MUTED, alpha=0.25, label="plugged in at work, not charging"),
             Patch(facecolor="none", edgecolor=style.MUTED, linestyle="--", label="waiting for a charger"),
             Line2D([], [], color=style.MUTED, lw=3, label="driving"),
+            Patch(facecolor="none", edgecolor=style.MUTED, label="errand / weekend trip (parked away)"),
             Patch(facecolor=style.PEAK_BAND, label="at work / on-peak hours (top panels)"),
         ]
         fig.legend(handles=legend, loc="outside lower center", ncols=4, fontsize=8)

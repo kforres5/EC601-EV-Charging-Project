@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import bisect
 import csv
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
@@ -47,12 +47,21 @@ class EversourcePriceSchedule:
     off-peak rate stays correct; with no row that month, the closest earlier row.
     """
 
-    def __init__(self, path: Path | str, customer_class: str, peak: PeakWindow) -> None:
+    def __init__(self, path: Path | str, customer_class: str, peak: PeakWindow,
+                 holidays: tuple[date, ...] = (), holiday_prices: str = "posted") -> None:
+        """Holidays (`holidays`): holiday_prices="posted" (default) uses the price the CSV
+        posts for the holiday, and only if it has no row for that day, the last earlier
+        non-holiday weekday's on-peak price; "previous_day" always uses the last weekday's.
+        Either way the off-peak price stays the month's."""
+        if holiday_prices not in ("posted", "previous_day"):
+            raise ValueError("holiday_prices must be 'posted' or 'previous_day'")
         if customer_class not in EVERSOURCE_COLUMNS:
             raise ValueError(f"unknown customer_class {customer_class!r}")
         label = EVERSOURCE_COLUMNS[customer_class]
         on_col, off_col = f"{label} On-Peak [$/kWh]", f"{label} Off-Peak [$/kWh]"
         self.peak = peak
+        self.holidays = frozenset(holidays)
+        self.holiday_prices = holiday_prices
         self._rates: dict[date, tuple[float, float]] = {}
 
         with open(path, newline="", encoding="utf-8-sig") as f:
@@ -74,6 +83,16 @@ class EversourcePriceSchedule:
 
     def rates_for(self, d: date) -> tuple[float, float]:
         """(on_peak, off_peak) $/kWh that apply on date d."""
+        if d in self.holidays and (self.holiday_prices == "previous_day" or d not in self._rates):
+            off = self._posted(d)[1]
+            prev = d - timedelta(days=1)
+            for _ in range(10):
+                if prev not in self.holidays and prev.weekday() < 5 and prev >= self.first_date:
+                    return self._posted(prev)[0], off
+                prev -= timedelta(days=1)
+        return self._posted(d)
+
+    def _posted(self, d: date) -> tuple[float, float]:
         if d in self._rates:
             return self._rates[d]
         if not (self.first_date <= d <= self.last_date):
