@@ -43,12 +43,14 @@ prices (via PlanningView), and its own work limits.
 Step order (15 minutes by default):
   (start) every strategy's begin_step() is called once per car (MARL agents decide here)
   0. cars at a public station leave once done; cars at home may head out to one
+     (also: finished days' public station fixed costs are split among that day's users)
   1. cars whose driver left a site unplug
   2. work rules: a strategy may release its work charger (release_charger);
      move-your-car and the daily limit move cars off work chargers
   3. cars at home plug into their own charger; cars at work ask their strategy
      whether to plug in; cars at a station plug in; no charger free = wait
-  4. plugged-in cars charge (strategy picks how much; at a station, the visit's target)
+  4. plugged-in cars charge (strategy picks how much; at a station, the visit's target);
+     sites with a grid cap (p_max_kw) share power proportionally
   5. driving drains the battery; trip and buffer metrics update
 """
 from __future__ import annotations
@@ -110,18 +112,25 @@ class CommuteEVResult:
     def time_cost(self) -> float:
         """The driver's time on public charging trips, in dollars (A7)."""
         return self.public_hours * self.value_of_time
+    public_fixed_cost: float = 0.0  # this driver's share of public stations' network + maintenance
+    home_fixed_cost: float = 0.0    # network + maintenance fee for the home L2 charger
 
     @property
     def energy_kwh(self) -> float:
         return self.home_kwh + self.work_kwh + self.public_kwh
 
     @property
-    def cost(self) -> float:
+    def energy_cost(self) -> float:
         return self.home_cost + self.work_cost + self.public_cost
 
     @property
+    def cost(self) -> float:
+        return self.energy_cost + self.home_fixed_cost + self.public_fixed_cost
+
+    @property
     def avg_price_per_kwh(self) -> float:
-        return self.cost / self.energy_kwh if self.energy_kwh else 0.0
+        """$/kWh of energy only; fixed fees are excluded."""
+        return self.energy_cost / self.energy_kwh if self.energy_kwh else 0.0
 
     @property
     def missed_goal(self) -> bool:
@@ -138,14 +147,34 @@ class StationResult:
     energy_kwh: float
     peak_kw: float
     bills: list[MonthlyBill]
+    fixed_cost: float = 0.0
+    fee_revenue: float = 0.0
+    num_chargers: int = 0
+    charger_kw: float = 0.0
+    hours: float = 0.0              # length of the run
+    plugged_hours: float = 0.0      # charger-hours occupied
+    capped_hours: float = 0.0       # hours demand exceeded p_max_kw
+    curtailed_kwh: float = 0.0
 
     @property
-    def site_cost(self) -> float:
-        return sum(b.total for b in self.bills)
+    def utilization(self) -> float:
+        """Share of charger-hours with a car plugged in."""
+        denom = self.num_chargers * self.hours
+        return self.plugged_hours / denom if denom else 0.0
+
+    @property
+    def energy_utilization(self) -> float:
+        """Energy delivered vs. nameplate (chargers x kW x hours)."""
+        cap = self.num_chargers * self.charger_kw * self.hours
+        return self.energy_kwh / cap if cap else 0.0
 
     @property
     def margin(self) -> float:
-        return self.revenue - self.site_cost
+        return self.revenue + self.fee_revenue - self.site_cost
+
+    @property
+    def site_cost(self) -> float:
+        return sum(b.total for b in self.bills) + self.fixed_cost
 
 
 @dataclass
@@ -162,10 +191,17 @@ class CommuteResult:
     strategy: str = ""
     stations: list[StationResult] = field(default_factory=list)
     notes: str = ""                 # e.g. the central controller's solver summary
+    work_capped_hours: float = 0.0      # hours the work hub's demand exceeded p_max_kw
+    work_curtailed_kwh: float = 0.0     # energy it couldn't deliver because of the cap
+    work_fixed_cost: float = 0.0        # network + maintenance over the run
+
+    @property
+    def work_capped_share(self) -> float:
+        hours = self.steps_run * self.config.step_minutes / 60
+        return self.work_capped_hours / hours if hours else 0.0
 
     @property
     def total_cost(self) -> float:
-        """What all drivers paid (home bills + work fees + public charging)."""
         return sum(r.cost for r in self.ev_results)
 
     @property
@@ -184,12 +220,20 @@ class CommuteResult:
 
     @property
     def work_site_cost(self) -> float:
-        return sum(b.total for b in self.work_bills)
+        return sum(b.total for b in self.work_bills) + self.work_fixed_cost
 
     @property
     def work_margin(self) -> float:
-        """Work hub: fees collected minus its utility bill."""
+        """Work hub: fees collected minus its utility bill and fixed cost."""
         return self.work_revenue - self.work_site_cost
+
+@dataclass
+class _Draw:
+    ev: EV
+    site: Site
+    visit: Optional[Visit]
+    ctx: ChargeContext
+    stored: float            # battery-side kWh this car would add this step
 
 
 # ------------------------------------------------------------ what a driver sees
@@ -390,6 +434,13 @@ class CommuteSimulation:
         self._station_revenue = defaultdict(float)
         self._station_peak = defaultdict(float)
         self.steps_run = 0
+        self._days_seen: set[date] = set()             # calendar days the run touched (daily fees)
+        self._station_users: dict[tuple[str, date], set[str]] = defaultdict(set)   # (station, day) -> ev_ids that charged
+        self._fee_revenue = defaultdict(float)                                     # station -> per-user fees collected
+        self._fixed_billed: dict[str, date] = {}       # ev_id -> last day its home-charger fee was billed
+        self._capped_hours = defaultdict(float)        # site -> hours its requested draw exceeded p_max_kw
+        self._curtailed_kwh = defaultdict(float)       # site -> grid-side kWh not delivered because of the cap
+        self._station_plugged_hours = defaultdict(float)   # station -> charger-hours occupied
 
     # ------------------------------------------------------------ setup
     def add_driver(self, ev: EV, home_charger: str = "L2") -> None:
@@ -427,6 +478,10 @@ class CommuteSimulation:
 
     def finish(self) -> CommuteResult:
         """Results so far (call once, after the last step)."""
+            self._step()
+            self.clock.advance()
+            steps += 1
+        self._settle_public_fees()
         self._record(self.clock.now, {}, closing=True)
         return self._collect(self.steps_run)
 
@@ -489,6 +544,16 @@ class CommuteSimulation:
         step_end = now + self.clock.step
         step_h = self.clock.step_hours
         today = now.date()
+        self._days_seen.add(today)
+        self._settle_public_fees(before=today)
+        
+        # daily home-charger fee (network + maintenance), once per calendar day
+        for ev in self.evs:
+            home = self.homes.get(ev.ev_id)
+            if home is not None and home.fixed_cost_per_day > 0 and self._fixed_billed.get(ev.ev_id) != today:
+                self._fixed_billed[ev.ev_id] = today
+                ev.cost += home.fixed_cost_per_day
+                self._stats[ev.ev_id]["home_fixed_cost"] += home.fixed_cost_per_day
 
         # start: strategies that decide once per step (MARL agents) decide now
         for ev in self.evs:
@@ -571,11 +636,12 @@ class CommuteSimulation:
                 else:
                     self._waiting.discard(ev.ev_id)
 
-        # 4. charge
+        # 4. charge (sites with a grid cap, p_max_kw, share power proportionally)
         before = {ev.ev_id: (ev.soc, ev.cost) for ev in self.evs}
-        drawn: dict[str, float] = {}
-        home_kw = work_kw = 0.0
-        station_kw = defaultdict(float)
+        eff = self.cfg.charging_efficiency
+
+        # 4a. what each plugged-in car would take this step
+        draws: list[_Draw] = []
         for ev in self.evs:
             site = self._plugged.get(ev.ev_id)
             if site is None:
@@ -595,8 +661,18 @@ class CommuteSimulation:
                 limit = max(0.0, visit.target_kwh - visit.charged_kwh)
             else:
                 limit = ev.strategy.charge_limit_kwh(ev, ctx)
-            eff = self.cfg.charging_efficiency
             stored = min(ev.charge_capacity_kwh(site.charger_kw, site.kind, hours, eff), limit)
+            draws.append(_Draw(ev, site, visit, ctx, stored))
+
+        # 4b. sites over their grid cap share power
+        self._apply_grid_caps(draws, step_h)
+
+        # 4c. deliver the energy
+        drawn: dict[str, float] = {}
+        home_kw = work_kw = 0.0
+        station_kw = defaultdict(float)
+        for d in draws:
+            ev, site, visit, ctx, stored = d.ev, d.site, d.visit, d.ctx, d.stored
             if stored <= _EPS:
                 if site is w:
                     self._idle_since.setdefault(ev.ev_id, now)
@@ -614,6 +690,7 @@ class CommuteSimulation:
                 work_kw += kwh / step_h
             elif visit is not None:
                 where = "public"
+                self._station_users[(site.name, today)].add(ev.ev_id)
                 visit.charged_kwh += stored
                 s[f"public_kwh_{site.public_kind}"] += kwh
                 station_kw[site.name] += kwh / step_h
@@ -633,6 +710,7 @@ class CommuteSimulation:
             st.meter.record(now, self.clock.step, kw * step_h, st.is_on_peak(now), st.supply.price_at(now))
             self._station_kwh[name] += kw * step_h
             self._station_peak[name] = max(self._station_peak[name], kw)
+            self._station_plugged_hours[name] += len(st.station.active_sessions()) * step_h
         if home_kw > self._peak_home[0]:
             self._peak_home = (home_kw, now)
         self._peak_work = max(self._peak_work, work_kw)
@@ -662,6 +740,41 @@ class CommuteSimulation:
 
     def _work_hours_left(self, ev: EV, day: date) -> float:
         return PlanningView(self, ev).work_hours_left(day)
+
+    def _apply_grid_caps(self, draws: list[_Draw], step_h: float) -> None:
+        """Scale down the cars at any site whose total grid draw exceeds p_max_kw."""
+        eff = self.cfg.charging_efficiency
+        by_site: dict[str, list[_Draw]] = defaultdict(list)
+        for d in draws:
+            if d.site.p_max_kw is not None:
+                by_site[d.site.name].append(d)
+        for group in by_site.values():
+            site = group[0].site
+            requests = {d.ev.ev_id: d.stored / eff / step_h for d in group}   # grid-side kW
+            total = sum(requests.values())
+            granted = site.allocate_power(requests)
+            if total > site.p_max_kw + _EPS:
+                self._capped_hours[site.name] += step_h
+                self._curtailed_kwh[site.name] += (total - site.p_max_kw) * step_h
+            for d in group:
+                asked = requests[d.ev.ev_id]
+                if asked > _EPS:
+                    d.stored *= granted[d.ev.ev_id] / asked
+
+    def _settle_public_fees(self, before: Optional[date] = None) -> None:
+        """Split each finished day's station fixed cost equally among that day's users.
+        before=None settles everything (end of run)."""
+        ev_by_id = {e.ev_id: e for e in self.evs}
+        for key in sorted(k for k in self._station_users if before is None or k[1] < before):
+            users = self._station_users.pop(key)
+            fee = self.public[key[0]].fixed_cost_per_day
+            if fee <= 0 or not users:
+                continue
+            share = fee / len(users)
+            for ev_id in sorted(users):
+                ev_by_id[ev_id].cost += share
+                self._stats[ev_id]["public_fixed_cost"] += share
+            self._fee_revenue[key[0]] += fee
 
     # ------------------------------------------------------------ recording
     def _state(self, ev: EV, now: datetime, drawn: dict[str, float]) -> EVState:
@@ -740,12 +853,21 @@ class CommuteSimulation:
                 public_kwh_by_kind={k: s[f"public_kwh_{k}"] for k in ("L2", "DCFC")
                                     if s[f"public_kwh_{k}"] > 0},
                 value_of_time=self.cfg.value_of_time,
+                public_fixed_cost=s["public_fixed_cost"],
+                home_fixed_cost=s["home_fixed_cost"],
             ))
         names = sorted({r.strategy for r in results})
         prorate = self.cfg.prorate_fixed_charges
+        hours = steps * self.clock.step_hours
         stations = [StationResult(name=n, kind=st.public_kind, price=st.flat_price,
                                   revenue=self._station_revenue[n], energy_kwh=self._station_kwh[n],
-                                  peak_kw=self._station_peak[n], bills=st.meter.bills(st.rate, prorate))
+                                  peak_kw=self._station_peak[n], bills=st.meter.bills(st.rate, prorate),
+                                  fixed_cost=st.fixed_cost_per_day * len(self._days_seen),
+                                  fee_revenue=self._fee_revenue[n],
+                                  num_chargers=st.station.num_chargers, charger_kw=st.charger_kw,
+                                  hours=hours, plugged_hours=self._station_plugged_hours[n],
+                                  capped_hours=self._capped_hours[n],
+                                  curtailed_kwh=self._curtailed_kwh[n])
                     for n, st in self.public.items()]
         return CommuteResult(
             ev_results=results, config=self.cfg, steps_run=steps, ended_at=self.clock.now,
@@ -753,4 +875,8 @@ class CommuteSimulation:
             work_bills=self.work.meter.bills(self.work.rate, prorate),
             peak_home_kw=self._peak_home[0], peak_home_at=self._peak_home[1],
             peak_work_kw=self._peak_work, strategy=" + ".join(names), stations=stations,
+            work_capped_hours=self._capped_hours["work"],
+            work_curtailed_kwh=self._curtailed_kwh["work"],
+            work_fixed_cost=self.work.fixed_cost_per_day * len(self._days_seen),
         )
+        
