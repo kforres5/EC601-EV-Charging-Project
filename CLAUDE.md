@@ -79,7 +79,7 @@ tests/             pytest; tests/helpers.py pins round-number configs
 ```
 pip install -r requirements.txt          # pytest, matplotlib, scipy, numpy
 pip install -r requirements-ppo.txt      # only for PPO: Stable-Baselines3 + sb3-contrib (brings PyTorch)
-python -m pytest                         # 209 tests (2 PPO tests skip without Stable-Baselines3); keep them passing
+python -m pytest                         # 213 tests (2 PPO tests skip without Stable-Baselines3); keep them passing
 python run_greedy.py                     # always vs greedy: 10 drivers, 3 work chargers, 1 week of July 2025
 python run_greedy.py --strategy all      # + the centralized controller (solves take seconds)
 python run_greedy.py --strategy greedy,central --start 2026-01-05 --chargers 2 --no-home-share 0.3
@@ -91,6 +91,8 @@ python scripts/sweep_central_vs_greedy.py   # when does central beat greedy on p
 python train_marl.py                     # MARL bandit agents: train 200 simulated days (~25 s), test vs always/greedy
 python train_marl.py --learner ppo       # MARL PPO agents: 2000 simulated days (~10-15 min)
 python train_marl.py --sample-drivers --seed 3 --evs 12 --chargers 1 --no-home-share 0.3 --compare always,greedy,central
+python train_marl.py --test-months 2025-01,2025-07,2026-01,2026-04,2026-07,2026-10 --test-weeks 0 --cycle-weeks --train-days 1092   # season hold-out split
+python scripts/run_pushback_experiments.py --budget 160   # all Dec 2 results runs, resumable; then scripts/marl_report.py
 python run_greedy.py --strategy greedy,marl --marl-checkpoint outputs/runX_train-.../checkpoint --plot
 python scripts/sweep_marl.py --seeds 0,1,2 --vary goal_credit=0.25,1 --vary energy_margin=0,0.05   # seeds + sensitivity
 python run_greedy.py --strategy all --value-of-time 19.4      # every strategy counts drivers' time on public trips
@@ -180,6 +182,10 @@ Full reasoning: `team_notes/Modeling_Assumptions.md` (A1-A9, M1-M8). Data notes:
 
 ## Results so far (for context, not final)
 
+**Latest (Dec 2): `team_notes/MARL_Results.md`** (season hold-out test months, 3 training seeds, 3 driver
+samples, ablations, charger sweep; re-run with `scripts/run_pushback_experiments.py`). It supersedes the MARL
+numbers below.
+
 - July 2025 week, 10 drivers: greedy pays ~$0.20/kWh vs ~$0.25 always-charge; greedy 0% on-peak,
   always-charge starts home charging at 17:00 (on-peak). No missed goals.
 - January 2026: home off-peak (~$0.27 incl. delivery) costs more than the $0.25 work fee, so greedy
@@ -238,7 +244,9 @@ Full reasoning: `team_notes/Modeling_Assumptions.md` (A1-A9, M1-M8). Data notes:
 - Price data ends Oct 2026; dates outside raise `KeyError`. Rate EV-L can't be a pass-through
   driver price (it depends on the monthly load factor).
 - The commute animation fits at most 16 cars; long runs pick a frame step automatically.
-- MARL: anything that changes `OBS_NAMES` or the action list makes old checkpoints unusable
+- MARL: anything that changes `OBS_NAMES` or the action list makes old checkpoints unusable (Dec 2: `work_queue`
+  was added, so checkpoints from before Dec 2 must be retrained). Split long training over several runs with
+  `--max-seconds` / `--resume` and pass `--total-days` so PPO's schedule continues instead of restarting
   (`load_checkpoint` refuses them); retrain. Checkpoints live in the run folder (git-ignored).
   Reward sizes in `marl/reward.py` are placeholders. Compare strategies on $/kWh, waiting and
   missed goals: MARL agents end the week at ~80% charge, greedy and central near 45%.

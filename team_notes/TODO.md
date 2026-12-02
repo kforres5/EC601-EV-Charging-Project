@@ -223,8 +223,11 @@ the checkboxes below (`python scripts/make_uml_diagram.py`).
       bandit's $0.201). Tried so far: longer training, bigger updates (MARL_Agent_Plan.md).
       Next: more seeds at `n_steps=512`, a larger network, a shared starting policy
 - [ ] Stress tests: July 2025 (big gap), March 2026 (small gap), January 2026 (flipped prices, 81.8¢ spike)
-- [ ] Run each experiment with several random seeds; compare against all baselines
-- [ ] Results tables and charts for the final presentation
+- [x] Run each experiment with several random seeds; compare against all baselines (Dec 2: 3 training seeds,
+      3 driver samples, season hold-out test months, ablations, charger sweep; `team_notes/MARL_Results.md`)
+- [x] Results tables and charts for the final presentation (`team_notes/MARL_Results.md`, `team_notes/figures/`)
+- [ ] Why the bandit overuses public charging with driver sample 5 (+22-31% vs central in Crowded)
+- [ ] Re-run the main comparison with value of time $19.40/h
 
 ---
 

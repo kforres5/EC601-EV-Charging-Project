@@ -191,7 +191,7 @@ def save_checkpoint(folder: Path | str, learners: dict, scenario: Scenario, obse
     meta = {"learner": kind, "trained_days": trained_days, "agents": agents,
             "observation": list(OBS_NAMES), "actions": list(ACTION_NAMES),
             "observer": {"goal_hours": observer.goal_hours, "topup_hours": observer.topup_hours,
-                         "min_visit_kwh": observer.min_visit_kwh},
+                         "min_visit_kwh": observer.min_visit_kwh, "show_queue": observer.show_queue},
             "reward": reward.to_dict(), "target_soc": scenario.target_soc,
             "episode_days": scenario.episode_days}
     meta.update(extra or {})

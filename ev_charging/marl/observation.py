@@ -45,6 +45,7 @@ OBS_NAMES = (
     # where the car is and what it has
     "at_home", "at_work", "driving", "at_public",
     "home_kw", "holding_work_charger", "waiting", "work_hours_left", "work_charger_free",
+    "work_queue",      # other cars waiting for a work charger (only with Observer.show_queue)
     # time and schedule
     "time_sin", "time_cos", "works_today", "works_tomorrow", "hours_to_leave",
     # prices ($/kWh values are divided by PRICE_SCALE)
@@ -62,6 +63,7 @@ OBS_SIZE = len(OBS_NAMES)
 KWH_SCALE = 20.0        # kWh features: 20 kWh -> 1.0
 PRICE_SCALE = 0.5       # price features: $0.50/kWh -> 1.0
 MONEY_SCALE = 5.0       # dollar features: $5 -> 1.0
+QUEUE_SCALE = 4.0       # work_queue: 4 cars waiting -> 1.0
 
 
 @dataclass
@@ -90,6 +92,7 @@ class Observer:
     goal_hours: float = 24.0        # charge goal looks this far ahead (A8: next day's driving)
     topup_hours: float = 48.0       # a public top-up covers this much driving
     min_visit_kwh: float = 5.0      # smallest public charging trip worth making
+    show_queue: bool = False        # see how many other cars wait for a work charger (ablation)
 
     def __post_init__(self) -> None:
         self._prices: dict = {}     # (price schedule, flat price, time) -> next 24 hourly prices
@@ -167,6 +170,8 @@ class Observer:
                  work_hours_left=(min(1.0, hours_left / limit) if limit else float(hours_left > 0)))
         free = view.free_chargers(work) if work_has else None
         f["work_charger_free"] = float(bool(free))
+        if self.show_queue and loc is Location.WORK and work_has:
+            f["work_queue"] = min(1.0, view.cars_waiting(work) / QUEUE_SCALE)
 
         # the charger where the car is now
         here = power = None

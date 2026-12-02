@@ -63,6 +63,14 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--test-to", default="2026-10-25", help="last test day")
     ap.add_argument("--test-weeks", type=int, default=4,
                     help="test weeks, spread evenly over the test months (0 = every week)")
+    ap.add_argument("--test-months", default=None,
+                    help="hold out whole months instead of one test period, e.g. "
+                         "2025-01,2025-07,2026-01,2026-04,2026-07,2026-10: test weeks lie inside them, "
+                         "training weeks (from --train-from to --test-to) never touch them")
+    ap.add_argument("--cycle-weeks", action="store_true",
+                    help="training goes through every training week (shuffled) before repeating one")
+    ap.add_argument("--show-queue", action="store_true",
+                    help="ablation: agents see how many other cars wait for a work charger")
     ap.add_argument("--compare", default="always,greedy",
                     help="baselines to run on the test weeks: comma list of always, greedy, central")
     ap.add_argument("--train-soc", default="0.3,0.8",
@@ -71,6 +79,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--resume", type=Path, default=None,
                     help="checkpoint folder to keep training (its learner and drivers are used)")
     ap.add_argument("--checkpoint-every", type=int, default=25, help="save the agents every N episodes")
+    ap.add_argument("--max-seconds", type=float, default=None,
+                    help="stop training after this many seconds and save (continue with --resume)")
+    ap.add_argument("--total-days", type=float, default=None,
+                    help="the whole training run's length when it is split over several --resume runs: "
+                         "sets how far along training is (PPO lowers its learning rate and exploration with it)")
     rg.add_scenario_options(ap)
     g = ap.add_argument_group("reward (ev_charging/marl/reward.py)")
     d = RewardConfig()
@@ -106,8 +119,17 @@ def build_scenarios(a, drivers):
     a.start, a.days = a.train_from, a.episode_days       # build_config wants a start and length
     cfg = rg.build_config(a)
     span = timedelta(days=a.episode_days)
-    train_starts = [m for m in mondays(day(a.train_from), day(a.train_to)) if m + span <= day(a.train_to) + timedelta(days=1)]
-    test_starts = [m for m in mondays(day(a.test_from), day(a.test_to)) if m + span <= day(a.test_to) + timedelta(days=1)]
+    if getattr(a, "test_months", None):
+        held = {tuple(int(x) for x in m.strip().split("-")) for m in a.test_months.split(",") if m.strip()}
+        months = lambda m: {((m + timedelta(days=i)).year, (m + timedelta(days=i)).month)
+                            for i in range(a.episode_days)}
+        end = day(a.test_to) + timedelta(days=1)
+        weeks = [m for m in mondays(day(a.train_from), day(a.test_to)) if m + span <= end]
+        test_starts = [m for m in weeks if months(m) <= held]
+        train_starts = [m for m in weeks if not months(m) & held]
+    else:
+        train_starts = [m for m in mondays(day(a.train_from), day(a.train_to)) if m + span <= day(a.train_to) + timedelta(days=1)]
+        test_starts = [m for m in mondays(day(a.test_from), day(a.test_to)) if m + span <= day(a.test_to) + timedelta(days=1)]
     if not train_starts or not test_starts:
         raise SystemExit("no whole episode fits in the training or test period; check the dates")
     if a.test_weeks and a.test_weeks < len(test_starts):
@@ -116,7 +138,7 @@ def build_scenarios(a, drivers):
         test_starts = [test_starts[i] for i in picks]
     lo, hi = (float(x) for x in a.train_soc.split(","))
     scenario = Scenario(cfg, drivers, train_starts, episode_days=a.episode_days, target_soc=a.target,
-                        soc_range=(lo, hi))
+                        soc_range=(lo, hi), cycle_starts=getattr(a, "cycle_weeks", False))
     return scenario, test_starts
 
 
@@ -170,7 +192,7 @@ def run(a, folder: Path, resumed) -> None:
     else:
         a.start, a.days = a.train_from, a.episode_days
         drivers = rg.drivers_for(a, rg.build_config(a))
-        observer, done_days = Observer(), 0.0
+        observer, done_days = Observer(show_queue=a.show_queue), 0.0
         learners = None
     scenario, test_starts = build_scenarios(a, drivers)
     if learners is None:
@@ -189,6 +211,9 @@ def run(a, folder: Path, resumed) -> None:
           f"starting SOC {a.soc:.0%}\n")
 
     env = ChargingEnv(scenario, reward=reward, observer=observer)
+    env.cycle_seed = a.train_seed
+    env.episode_index = round(done_days / a.episode_days)       # resumed: carry on the same order of weeks
+    total_planned = a.total_days or (done_days + episodes * a.episode_days)
     checkpoint = folder / "checkpoint"
     rows = []
     t0 = clock.time()
@@ -207,9 +232,14 @@ def run(a, folder: Path, resumed) -> None:
         print(f"  {'episode':>7} {'sim days':>8} {'reward/driver-day':>17} {'$/kWh':>7} {'on-peak':>8} "
               f"{'public kWh':>10} {'waiting h':>9} {'missed':>6} {'seconds':>7}")
         for i in range(1, episodes + 1):
+            if a.max_seconds is not None and clock.time() - t0 > a.max_seconds:
+                episodes = i - 1
+                print(f"  stopped after {episodes} episodes (--max-seconds {a.max_seconds:g})")
+                break
             for learner in learners.values():
-                learner.set_progress((i - 1) / episodes)
-            result, stats = run_episode(env, learners, train=True, seed=a.train_seed if i == 1 else None)
+                learner.set_progress((done_days + (i - 1) * a.episode_days) / total_planned)
+            result, stats = run_episode(env, learners, train=True,
+                                        seed=a.train_seed + round(done_days) if i == 1 else None)
             s = summarize([result])
             row = {"episode": i, "start": f"{env.start:%Y-%m-%d}", "simulated_days": done_days + i * a.episode_days,
                    "reward_per_driver_day": round(sum(stats["reward"].values()) / n_drivers / a.episode_days, 4),

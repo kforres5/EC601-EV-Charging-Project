@@ -339,6 +339,15 @@ class PlanningView:
         """At work or a station, wanted a charger last step and none was free."""
         return self.ev.ev_id in self._sim._waiting
 
+    def cars_waiting(self, site: Site) -> int:
+        """Other cars waiting for a charger at `site`, if this driver can see them:
+        the work hub while the car is there (the driver is standing in the lot). Else 0."""
+        if site is not self.work or self.location is not Location.WORK:
+            return 0
+        sim = self._sim
+        return sum(1 for i in sim._waiting if i != self.ev.ev_id
+                   and sim.itinerary[i].location_at(self.now) is Location.WORK)
+
     def free_chargers(self, site: Site) -> Optional[int]:
         """Free chargers at `site`, if this driver can see them: the work hub
         while the car is there (the driver is standing in the lot), and public

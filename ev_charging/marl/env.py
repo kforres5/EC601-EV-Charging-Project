@@ -58,6 +58,9 @@ class Scenario:
     drivers: Sequence[tuple[DriverProfile, str]]       # (schedule, home charger type) per car
     starts: Sequence[datetime]                          # episode start dates to draw from
     episode_days: int = 7
+    cycle_starts: bool = False      # True: go through every start date (shuffled) before repeating;
+                                    # the order depends only on ChargingEnv.cycle_seed and the episode
+                                    # number, so training resumed from a checkpoint carries on the same order
     target_soc: float = 0.8
     soc_range: tuple[float, float] = (0.3, 0.8)         # starting SOC drawn from this range
 
@@ -87,6 +90,8 @@ class ChargingEnv:
         self.observation_size = OBS_SIZE
         self.num_actions = N_ACTIONS
         self._rng = random.Random()
+        self.cycle_seed = 0             # cycle_starts: which shuffled order
+        self.episode_index = 0          # cycle_starts: episodes drawn so far (set it when resuming)
         self.sim: Optional[CommuteSimulation] = None
         self._obs: dict[str, Observation] = {}
         self._strategy: Optional[MARLStrategy] = None
@@ -99,7 +104,17 @@ class ChargingEnv:
         if seed is not None:
             self._rng = random.Random(seed)
         sc = self.scenario
-        begin = start if start is not None else self._rng.choice(list(sc.starts))
+        if start is not None:
+            begin = start
+        elif sc.cycle_starts:
+            n = len(sc.starts)
+            k = self.episode_index
+            deck = list(sc.starts)
+            random.Random(self.cycle_seed * 100_003 + k // n).shuffle(deck)
+            begin = deck[k % n]
+            self.episode_index += 1
+        else:
+            begin = self._rng.choice(list(sc.starts))
         cfg = replace(sc.cfg, start=begin, end=begin + timedelta(days=sc.episode_days))
         self.sim = CommuteSimulation(cfg, record=self.record)
         self._strategy = MARLStrategy(observer=self.observer)
